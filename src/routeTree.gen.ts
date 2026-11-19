@@ -16,6 +16,7 @@ import { Route as ApiPreviewMapRouteImport } from './routes/api/preview.map'
 import { Route as ApiPreviewPartyRouteImport } from './routes/api/preview.party'
 import { Route as ApiPreviewReplayRouteImport } from './routes/api/preview.replay'
 import { Route as ApiPreviewReplayBlRouteImport } from './routes/api/preview.replay-bl'
+import { Route as ApiPreviewReplaySsrRouteImport } from './routes/api/preview.replay-ssr'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -52,6 +53,11 @@ const ApiPreviewReplayBlRoute = ApiPreviewReplayBlRouteImport.update({
   path: '/api/preview/replay-bl',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPreviewReplaySsrRoute = ApiPreviewReplaySsrRouteImport.update({
+  id: '/api/preview/replay-ssr',
+  path: '/api/preview/replay-ssr',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -61,6 +67,7 @@ export interface FileRoutesByFullPath {
   '/api/preview/party': typeof ApiPreviewPartyRoute
   '/api/preview/replay': typeof ApiPreviewReplayRoute
   '/api/preview/replay-bl': typeof ApiPreviewReplayBlRoute
+  '/api/preview/replay-ssr': typeof ApiPreviewReplaySsrRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -70,6 +77,7 @@ export interface FileRoutesByTo {
   '/api/preview/party': typeof ApiPreviewPartyRoute
   '/api/preview/replay': typeof ApiPreviewReplayRoute
   '/api/preview/replay-bl': typeof ApiPreviewReplayBlRoute
+  '/api/preview/replay-ssr': typeof ApiPreviewReplaySsrRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -80,6 +88,7 @@ export interface FileRoutesById {
   '/api/preview/party': typeof ApiPreviewPartyRoute
   '/api/preview/replay': typeof ApiPreviewReplayRoute
   '/api/preview/replay-bl': typeof ApiPreviewReplayBlRoute
+  '/api/preview/replay-ssr': typeof ApiPreviewReplaySsrRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -91,6 +100,7 @@ export interface FileRouteTypes {
     | '/api/preview/party'
     | '/api/preview/replay'
     | '/api/preview/replay-bl'
+    | '/api/preview/replay-ssr'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -100,6 +110,7 @@ export interface FileRouteTypes {
     | '/api/preview/party'
     | '/api/preview/replay'
     | '/api/preview/replay-bl'
+    | '/api/preview/replay-ssr'
   id:
     | '__root__'
     | '/'
@@ -109,6 +120,7 @@ export interface FileRouteTypes {
     | '/api/preview/party'
     | '/api/preview/replay'
     | '/api/preview/replay-bl'
+    | '/api/preview/replay-ssr'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -119,6 +131,7 @@ export interface RootRouteChildren {
   ApiPreviewPartyRoute: typeof ApiPreviewPartyRoute
   ApiPreviewReplayRoute: typeof ApiPreviewReplayRoute
   ApiPreviewReplayBlRoute: typeof ApiPreviewReplayBlRoute
+  ApiPreviewReplaySsrRoute: typeof ApiPreviewReplaySsrRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -172,6 +185,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPreviewReplayBlRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/preview/replay-ssr': {
+      id: '/api/preview/replay-ssr'
+      path: '/api/preview/replay-ssr'
+      fullPath: '/api/preview/replay-ssr'
+      preLoaderRoute: typeof ApiPreviewReplaySsrRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -183,6 +203,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPreviewPartyRoute: ApiPreviewPartyRoute,
   ApiPreviewReplayRoute: ApiPreviewReplayRoute,
   ApiPreviewReplayBlRoute: ApiPreviewReplayBlRoute,
+  ApiPreviewReplaySsrRoute: ApiPreviewReplaySsrRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -333,12 +333,14 @@ function Chip({
 function ReplayPreviewCard({
   titleText = 'ScoreSaber Replay',
   accentColor = '#ffde18',
+  showRank = true,
   data,
   player,
   images,
 }: {
   titleText?: string;
   accentColor?: string;
+  showRank?: boolean;
   data: ReplayPreviewScore;
   player: ScoreSaberReplayPlayer | null;
   images: PreviewImages;
@@ -629,7 +631,8 @@ function ReplayPreviewCard({
             style={{
               display: 'flex',
               alignItems: 'flex-end',
-              justifyContent: 'space-between',
+              justifyContent: showRank ? 'space-between' : 'flex-start',
+              gap: showRank ? 0 : 150,
               width: '100%',
               paddingRight: 10,
               marginTop: 4,
@@ -641,7 +644,9 @@ function ReplayPreviewCard({
             ) : (
               <Stat label="SCORE" value={integerFormat.format(score.modifiedScore)} color="#f2f3f7" />
             )}
-            <Stat label="RANK" value={`#${integerFormat.format(score.rank)}`} color="#f2f3f7" />
+            {showRank ? (
+              <Stat label="RANK" value={`#${integerFormat.format(score.rank)}`} color="#f2f3f7" />
+            ) : null}
           </div>
         </div>
       </div>
@@ -1007,6 +1012,99 @@ export async function renderBeatLeaderReplayPreview(
       }),
     );
     cacheSet(replayPreviewCache, `bl:${scoreId}`, rendered, previewCacheLimit, previewTtlMs);
+    return Result.ok(rendered);
+  });
+}
+
+export async function renderSsrReplayPreview(
+  scoreId: string,
+  origin: string,
+): Promise<Result<ArrayBuffer, PreviewError>> {
+  const cacheKey = `ssr:${scoreId}`;
+  const cached = cacheGet(replayPreviewCache, cacheKey);
+  if (cached !== undefined) return Result.ok(cached);
+
+  const fontsPending = loadFonts(origin);
+  const { fetchSsrReplayPreviewData } =
+    await import("./replay-preview-ssr-data.server");
+  const scoreResult = (await fetchSsrReplayPreviewData(scoreId)).mapError(
+    (error) =>
+      new PreviewError({
+        message: error.message,
+        status: error.status === 404 ? 404 : 502,
+        cause: error,
+      }),
+  );
+  if (scoreResult.isErr()) return Result.err(scoreResult.error);
+  const data = scoreResult.value;
+
+  const flagPath = flagFile(data.score.player.country);
+  const [cover, avatar, flag, logo] = await Promise.all([
+    fetchImageDataUrl(data.leaderboard.map.coverUrl),
+    fetchImageDataUrl(data.score.player.avatar),
+    flagPath === null
+      ? Promise.resolve(null)
+      : publicImageDataUrl(flagPath, "image/png", origin),
+    publicImageDataUrl("scoresaber.svg", "image/svg+xml", origin),
+  ]);
+
+  return Result.gen(async function* () {
+    const fonts = yield* Result.await(
+      Result.tryPromise({
+        try: () => fontsPending,
+        catch: (cause) =>
+          new PreviewError({
+            message: "preview fonts unavailable",
+            status: 500,
+            cause,
+          }),
+      }),
+    );
+    const rendered = yield* Result.await(
+      Result.tryPromise({
+        try: async () => {
+          const background =
+            cover === null
+              ? fallbackBackground
+              : blurredBackground(data.leaderboard.map.coverUrl, cover);
+          const images: PreviewImages = {
+            background,
+            cover,
+            avatar,
+            flag,
+            logo,
+          };
+          const svg = await satori(
+            <ReplayPreviewCard
+              titleText="ScoreSaber Replay"
+              showRank={false}
+              data={data}
+              player={null}
+              images={images}
+            />,
+            { ...previewSize, fonts, loadAdditionalAsset: loadFallbackAsset },
+          );
+          return Uint8Array.from(
+            new Resvg(svg, { font: { loadSystemFonts: false } })
+              .render()
+              .asPng(),
+          ).buffer;
+        },
+        catch: (cause) =>
+          new PreviewError({
+            message: "preview rendering failed",
+            status: 500,
+            cause,
+          }),
+      }),
+    );
+    cacheSet(
+      replayPreviewCache,
+      cacheKey,
+      rendered,
+      previewCacheLimit,
+      previewTtlMs,
+    );
     return Result.ok(rendered);
   });
 }
