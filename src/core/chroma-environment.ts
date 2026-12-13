@@ -234,14 +234,12 @@ const v2MaterialSchema = z
     _shaderKeywords: optionalKeywordsSchema,
     _track: beatSaberTrackSchema,
   })
-  .transform(
-    (data): ChromaMaterial => ({
-      shader: data._shader,
-      color: data._color,
-      keywords: data._shaderKeywords,
-      tracks: data._track,
-    }),
-  );
+  .transform((data): ChromaMaterial => ({
+    shader: data._shader,
+    color: data._color,
+    keywords: data._shaderKeywords,
+    tracks: data._track,
+  }));
 
 const v3MaterialSchema = z
   .looseObject({
@@ -250,14 +248,12 @@ const v3MaterialSchema = z
     shaderKeywords: optionalKeywordsSchema,
     track: beatSaberTrackSchema,
   })
-  .transform(
-    (data): ChromaMaterial => ({
-      shader: data.shader,
-      color: data.color,
-      keywords: data.shaderKeywords,
-      tracks: data.track,
-    }),
-  );
+  .transform((data): ChromaMaterial => ({
+    shader: data.shader,
+    color: data.color,
+    keywords: data.shaderKeywords,
+    tracks: data.track,
+  }));
 
 const v2GeometrySchema = z
   .looseObject({
@@ -265,13 +261,11 @@ const v2GeometrySchema = z
     _material: z.union([z.string(), v2MaterialSchema]),
     _collision: beatSaberBooleanSchema,
   })
-  .transform(
-    (data): ChromaGeometry => ({
-      type: data._type,
-      material: data._material,
-      collision: data._collision,
-    }),
-  );
+  .transform((data): ChromaGeometry => ({
+    type: data._type,
+    material: data._material,
+    collision: data._collision,
+  }));
 
 const v3GeometrySchema = z
   .looseObject({
@@ -279,13 +273,11 @@ const v3GeometrySchema = z
     material: z.union([z.string(), v3MaterialSchema]),
     collision: beatSaberBooleanSchema,
   })
-  .transform(
-    (data): ChromaGeometry => ({
-      type: data.type,
-      material: data.material,
-      collision: data.collision,
-    }),
-  );
+  .transform((data): ChromaGeometry => ({
+    type: data.type,
+    material: data.material,
+    collision: data.collision,
+  }));
 
 const lightWithIdSchema = z
   .looseObject({ lightID: optionalIntegerSchema, type: optionalIntegerSchema })
@@ -376,24 +368,22 @@ const v3EnhancementSchema = z
     components: componentsSchema.optional().catch(undefined),
   })
   .refine((data) => data.geometry !== undefined || data.id !== undefined)
-  .transform(
-    (data): ChromaEnvironmentEnhancement => ({
-      id: data.id,
-      lookupMethod: data.lookupMethod ?? 'Exact',
-      geometry: data.geometry,
-      track: data.track,
-      duplicate: data.duplicate,
-      active: data.active,
-      scale: data.scale,
-      position: data.position,
-      rotation: data.rotation,
-      localPosition: data.localPosition,
-      localRotation: data.localRotation,
-      components: data.components,
-      lightId: data.components?.ILightWithId?.lightId,
-      lightType: data.components?.ILightWithId?.type,
-    }),
-  );
+  .transform((data): ChromaEnvironmentEnhancement => ({
+    id: data.id,
+    lookupMethod: data.lookupMethod ?? 'Exact',
+    geometry: data.geometry,
+    track: data.track,
+    duplicate: data.duplicate,
+    active: data.active,
+    scale: data.scale,
+    position: data.position,
+    rotation: data.rotation,
+    localPosition: data.localPosition,
+    localRotation: data.localRotation,
+    components: data.components,
+    lightId: data.components?.ILightWithId?.lightId,
+    lightType: data.components?.ILightWithId?.type,
+  }));
 
 const pointValueSchema = beatSaberJsonValueSchema.optional();
 
@@ -412,46 +402,6 @@ interface TrackAnimationInput {
   fogStartY?: z.output<typeof pointValueSchema>;
   fogAttenuation?: z.output<typeof pointValueSchema>;
   fogOffset?: z.output<typeof pointValueSchema>;
-}
-
-function optionalString(value: BeatmapCustomDataValue | undefined) {
-  return value == null ? undefined : beatSaberStringSchema.parse(value);
-}
-
-function trackAnimation(data: BeatmapCustomData, v2: boolean): TrackAnimationInput {
-  return v2
-    ? {
-        track: beatSaberTrack(data._track),
-        duration: beatSaberNumber(data._duration),
-        easing: optionalString(data._easing),
-        repeat: 0,
-        position: data._position,
-        localPosition: data._localPosition,
-        rotation: data._rotation,
-        localRotation: data._localRotation,
-        scale: data._scale,
-        color: data._color,
-        fogHeight: data._height,
-        fogStartY: data._startY,
-        fogAttenuation: data._attenuation,
-        fogOffset: data._offset,
-      }
-    : {
-        track: beatSaberTrack(data.track),
-        duration: beatSaberNumber(data.duration),
-        easing: optionalString(data.easing),
-        repeat: Math.max(Math.trunc(beatSaberNumber(data.repeat)), 0),
-        position: data.position,
-        localPosition: data.localPosition,
-        rotation: data.rotation,
-        localRotation: data.localRotation,
-        scale: data.scale,
-        color: data.color,
-        fogHeight: data._height,
-        fogStartY: data._startY,
-        fogAttenuation: data._attenuation,
-        fogOffset: data._offset,
-      };
 }
 
 const animatedBloomFogSchema = z.looseObject({
@@ -501,82 +451,20 @@ const v3ChromaSchema = z.looseObject({
   customEvents: z.array(v3CustomEventSchema.optional().catch(undefined)).catch([]),
 });
 
-function points<T>(parsed: T[]) {
-  return parsed.length === 0 ? undefined : parsed;
+export function parseV2ChromaEnvironment(input: BeatmapCustomData | undefined) {
+  return parseChromaEnvironment(input, 2);
 }
 
-function parseTrackAnimation(
-  time: number,
-  data: TrackAnimationInput,
-  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
-): ChromaTrackAnimation | undefined {
-  if (data.track.length === 0) return undefined;
+export function parseV3ChromaEnvironment(input: BeatmapCustomData | undefined) {
+  return parseChromaEnvironment(input, 3);
+}
+
+function emptyParsedCustomData(version: 2 | 3, input: BeatmapCustomData | undefined): ParsedBeatmapCustomData {
   return {
-    jsonTime: time,
-    songBpmTime: 0,
-    duration: data.duration,
-    durationSongBpmTime: 0,
-    track: data.track,
-    easing: data.easing,
-    repeat: data.repeat,
-    position: points(vectorPoints(data.position, definitions)),
-    localPosition: points(vectorPoints(data.localPosition, definitions)),
-    rotation: points(vectorPoints(data.rotation, definitions)),
-    localRotation: points(vectorPoints(data.localRotation, definitions)),
-    scale: points(vectorPoints(data.scale, definitions)),
-    color: points(vector4Points(data.color, definitions)),
-    fogHeight: points(numberPoints(data.fogHeight, definitions)),
-    fogStartY: points(numberPoints(data.fogStartY, definitions)),
-    fogAttenuation: points(numberPoints(data.fogAttenuation, definitions)),
-    fogOffset: points(numberPoints(data.fogOffset, definitions)),
-  };
-}
-
-function animatedBloomFog(
-  data: z.output<typeof animatedBloomFogSchema> | undefined,
-  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
-) {
-  if (data === undefined) return undefined;
-  const component: ChromaAnimatedBloomFogComponent = {
-    attenuation: points(numberPoints(data.attenuation, definitions)),
-    offset: points(numberPoints(data.offset, definitions)),
-    startY: points(numberPoints(data.startY, definitions)),
-    height: points(numberPoints(data.height, definitions)),
-  };
-  return Object.values(component).every((entry) => entry === undefined) ? undefined : component;
-}
-
-function animatedTubeBloom(
-  data: z.output<typeof animatedTubeBloomSchema> | undefined,
-  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
-) {
-  if (data === undefined) return undefined;
-  const component: ChromaAnimatedTubeBloomComponent = {
-    colorAlphaMultiplier: points(numberPoints(data.colorAlphaMultiplier, definitions)),
-    bloomFogIntensityMultiplier: points(numberPoints(data.bloomFogIntensityMultiplier, definitions)),
-  };
-  return Object.values(component).every((entry) => entry === undefined) ? undefined : component;
-}
-
-function parseComponentAnimation(
-  time: number,
-  data: z.output<typeof componentAnimationSchema>,
-  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
-): ChromaComponentAnimation | undefined {
-  if (data.track.length === 0) return undefined;
-  const components: ChromaAnimatedComponents = {
-    BloomFogEnvironment: animatedBloomFog(data.BloomFogEnvironment, definitions),
-    TubeBloomPrePassLight: animatedTubeBloom(data.TubeBloomPrePassLight, definitions),
-  };
-  if (Object.values(components).every((entry) => entry === undefined)) return undefined;
-  return {
-    jsonTime: time,
-    songBpmTime: 0,
-    duration: data.duration,
-    durationSongBpmTime: 0,
-    track: data.track,
-    easing: data.easing,
-    components,
+    chromaEnvironment: { ...EMPTY_CHROMA_ENVIRONMENT, version },
+    pointDefinitions: {},
+    events: [],
+    localSpaceSaberTrail: input?._localSpaceSaberTrail,
   };
 }
 
@@ -588,13 +476,7 @@ function parseChromaEnvironment(input: BeatmapCustomData | undefined, version: 2
   let events: { time: number; type: string; data: z.output<typeof beatSaberJsonObjectSchema> }[];
   if (v2) {
     const parsed = v2ChromaSchema.safeParse(input);
-    if (!parsed.success)
-      return {
-        chromaEnvironment: { ...EMPTY_CHROMA_ENVIRONMENT, version },
-        pointDefinitions: {},
-        events: [],
-        localSpaceSaberTrail: input?._localSpaceSaberTrail,
-      };
+    if (!parsed.success) return emptyParsedCustomData(version, input);
     const data = parsed.data;
     definitions = Object.fromEntries(
       data._pointDefinitions.flatMap((definition) =>
@@ -612,13 +494,7 @@ function parseChromaEnvironment(input: BeatmapCustomData | undefined, version: 2
     );
   } else {
     const parsed = v3ChromaSchema.safeParse(input);
-    if (!parsed.success)
-      return {
-        chromaEnvironment: { ...EMPTY_CHROMA_ENVIRONMENT, version },
-        pointDefinitions: {},
-        events: [],
-        localSpaceSaberTrail: input?._localSpaceSaberTrail,
-      };
+    if (!parsed.success) return emptyParsedCustomData(version, input);
     const data = parsed.data;
     definitions = Object.fromEntries(
       Object.entries(data.pointDefinitions).flatMap(([name, definition]) =>
@@ -671,10 +547,121 @@ function parseChromaEnvironment(input: BeatmapCustomData | undefined, version: 2
   };
 }
 
-export function parseV2ChromaEnvironment(input: BeatmapCustomData | undefined) {
-  return parseChromaEnvironment(input, 2);
+function trackAnimation(data: BeatmapCustomData, v2: boolean): TrackAnimationInput {
+  return v2
+    ? {
+        track: beatSaberTrack(data._track),
+        duration: beatSaberNumber(data._duration),
+        easing: optionalString(data._easing),
+        repeat: 0,
+        position: data._position,
+        localPosition: data._localPosition,
+        rotation: data._rotation,
+        localRotation: data._localRotation,
+        scale: data._scale,
+        color: data._color,
+        fogHeight: data._height,
+        fogStartY: data._startY,
+        fogAttenuation: data._attenuation,
+        fogOffset: data._offset,
+      }
+    : {
+        track: beatSaberTrack(data.track),
+        duration: beatSaberNumber(data.duration),
+        easing: optionalString(data.easing),
+        repeat: Math.max(Math.trunc(beatSaberNumber(data.repeat)), 0),
+        position: data.position,
+        localPosition: data.localPosition,
+        rotation: data.rotation,
+        localRotation: data.localRotation,
+        scale: data.scale,
+        color: data.color,
+        fogHeight: data._height,
+        fogStartY: data._startY,
+        fogAttenuation: data._attenuation,
+        fogOffset: data._offset,
+      };
 }
 
-export function parseV3ChromaEnvironment(input: BeatmapCustomData | undefined) {
-  return parseChromaEnvironment(input, 3);
+function parseTrackAnimation(
+  time: number,
+  data: TrackAnimationInput,
+  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
+): ChromaTrackAnimation | undefined {
+  if (data.track.length === 0) return undefined;
+  return {
+    jsonTime: time,
+    songBpmTime: 0,
+    duration: data.duration,
+    durationSongBpmTime: 0,
+    track: data.track,
+    easing: data.easing,
+    repeat: data.repeat,
+    position: points(vectorPoints(data.position, definitions)),
+    localPosition: points(vectorPoints(data.localPosition, definitions)),
+    rotation: points(vectorPoints(data.rotation, definitions)),
+    localRotation: points(vectorPoints(data.localRotation, definitions)),
+    scale: points(vectorPoints(data.scale, definitions)),
+    color: points(vector4Points(data.color, definitions)),
+    fogHeight: points(numberPoints(data.fogHeight, definitions)),
+    fogStartY: points(numberPoints(data.fogStartY, definitions)),
+    fogAttenuation: points(numberPoints(data.fogAttenuation, definitions)),
+    fogOffset: points(numberPoints(data.fogOffset, definitions)),
+  };
+}
+
+function parseComponentAnimation(
+  time: number,
+  data: z.output<typeof componentAnimationSchema>,
+  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
+): ChromaComponentAnimation | undefined {
+  if (data.track.length === 0) return undefined;
+  const components: ChromaAnimatedComponents = {
+    BloomFogEnvironment: animatedBloomFog(data.BloomFogEnvironment, definitions),
+    TubeBloomPrePassLight: animatedTubeBloom(data.TubeBloomPrePassLight, definitions),
+  };
+  if (Object.values(components).every((entry) => entry === undefined)) return undefined;
+  return {
+    jsonTime: time,
+    songBpmTime: 0,
+    duration: data.duration,
+    durationSongBpmTime: 0,
+    track: data.track,
+    easing: data.easing,
+    components,
+  };
+}
+
+function animatedBloomFog(
+  data: z.output<typeof animatedBloomFogSchema> | undefined,
+  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
+) {
+  if (data === undefined) return undefined;
+  const component: ChromaAnimatedBloomFogComponent = {
+    attenuation: points(numberPoints(data.attenuation, definitions)),
+    offset: points(numberPoints(data.offset, definitions)),
+    startY: points(numberPoints(data.startY, definitions)),
+    height: points(numberPoints(data.height, definitions)),
+  };
+  return Object.values(component).every((entry) => entry === undefined) ? undefined : component;
+}
+
+function animatedTubeBloom(
+  data: z.output<typeof animatedTubeBloomSchema> | undefined,
+  definitions: Readonly<Record<string, BeatmapCustomDataValue[]>>,
+) {
+  if (data === undefined) return undefined;
+  const component: ChromaAnimatedTubeBloomComponent = {
+    colorAlphaMultiplier: points(numberPoints(data.colorAlphaMultiplier, definitions)),
+    bloomFogIntensityMultiplier: points(numberPoints(data.bloomFogIntensityMultiplier, definitions)),
+  };
+  return Object.values(component).every((entry) => entry === undefined) ? undefined : component;
+}
+
+function optionalString(value: BeatmapCustomDataValue | undefined) {
+  return value == null ? undefined : beatSaberStringSchema.parse(value);
+}
+
+function points<T>(parsed: T[]) {
+  return parsed.length === 0 ? undefined : parsed;
 }

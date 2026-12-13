@@ -1,27 +1,27 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute } from '@tanstack/react-router';
 
-import { renderSsrReplayPreview } from "../../server/preview-image";
+import { renderSsrReplayPreview } from '../../server/preview-image';
 
 const errorHeaders = {
-  "cache-control": "no-store",
-  "content-type": "text/plain; charset=utf-8",
+  'cache-control': 'no-store',
+  'content-type': 'text/plain; charset=utf-8',
 };
 
-export const Route = createFileRoute("/api/preview/replay-ssr")({
+export const Route = createFileRoute('/api/preview/replay-ssr')({
   server: {
     handlers: {
       GET: async ({ request }) => {
         const url = new URL(request.url);
-        const scoreId = url.searchParams.get("scoreId");
+        const scoreId = url.searchParams.get('scoreId');
         if (!scoreId) {
-          return new Response("scoreId is required", {
+          return new Response('scoreId is required', {
             status: 400,
             headers: errorHeaders,
           });
         }
 
         if (!/^\d{1,20}$/.test(scoreId)) {
-          return new Response("invalid scoreId", {
+          return new Response('invalid scoreId', {
             status: 400,
             headers: errorHeaders,
           });
@@ -35,9 +35,9 @@ export const Route = createFileRoute("/api/preview/replay-ssr")({
         }
         return new Response(result.value, {
           headers: {
-            "cache-control": "public, max-age=600, s-maxage=600, stale-while-revalidate=86400",
-            "content-type": "image/png",
-            "x-content-type-options": "nosniff",
+            'cache-control': 'public, max-age=600, s-maxage=600, stale-while-revalidate=86400',
+            'content-type': 'image/png',
+            'x-content-type-options': 'nosniff',
           },
         });
       },

@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -11,6 +13,7 @@ import { MapPreviewCard } from './map-preview-card';
 import { fetchMapPreviewData } from './map-preview-data.server';
 import { PartyPreviewCard } from './party-preview-card';
 import { fetchPartyPreviewPlayer } from './party-preview-data.server';
+import { TtlLruCache } from './preview-cache.server';
 import { Divider, previewSize, Stat, type PreviewImages } from './preview-card';
 import { fetchReplayPreviewScore, type ReplayPreviewScore } from './replay-preview-data.server';
 
@@ -18,50 +21,205 @@ const previewTtlMs = 10 * 60 * 1000;
 const partyPreviewTtlMs = 24 * 60 * 60 * 1000;
 const partyFallbackTtlMs = 60 * 1000;
 const partyAssetTimeoutMs = 1_200;
-const previewCacheLimit = 64;
-const backgroundCacheLimit = 16;
 const fallbackTtlMs = 6 * 60 * 60 * 1000;
-const fallbackCacheLimit = 256;
 
 class PreviewError extends TaggedError('PreviewError')<{
   message: string;
   status: number;
   cause?: unknown;
-}>() {}
+}> {}
 
-interface CacheEntry<T> {
-  expires: number;
-  value: T;
+interface PartyPreviewHints {
+  playerName: string | null;
+  avatarUrl: string | null;
 }
 
-function cacheGet<T>(cache: Map<string, CacheEntry<T>>, key: string) {
-  const entry = cache.get(key);
-  if (entry === undefined) return undefined;
-  if (entry.expires < Date.now()) {
-    cache.delete(key);
-    return undefined;
-  }
-  cache.delete(key);
-  cache.set(key, entry);
-  return entry.value;
+interface PartyPreviewImage {
+  data: ArrayBuffer;
+  degraded: boolean;
 }
 
-function cacheSet<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T, limit: number, ttl: number) {
-  cache.delete(key);
-  cache.set(key, { expires: Date.now() + ttl, value });
-  for (const oldest of cache.keys()) {
-    if (cache.size <= limit) break;
-    cache.delete(oldest);
-  }
-}
-
-const replayPreviewCache = new Map<string, CacheEntry<ArrayBuffer>>();
-const mapPreviewCache = new Map<string, CacheEntry<ArrayBuffer>>();
-const partyPreviewCache = new Map<string, CacheEntry<PartyPreviewImage>>();
-const partyPreviewRequests = new Map<string, Promise<Result<PartyPreviewImage, PreviewError>>>();
-const backgroundCache = new Map<string, CacheEntry<string>>();
+const replayPreviewCache = new TtlLruCache<ArrayBuffer, PreviewError>(64, previewTtlMs);
+const mapPreviewCache = new TtlLruCache<ArrayBuffer, PreviewError>(64, previewTtlMs);
+const partyPreviewCache = new TtlLruCache<PartyPreviewImage, PreviewError>(64, partyPreviewTtlMs);
+const backgroundCache = new TtlLruCache<string>(16, previewTtlMs);
+const fallbackFontCache = new TtlLruCache<ArrayBuffer | null>(256, fallbackTtlMs);
+const emojiCache = new TtlLruCache<string | null>(256, fallbackTtlMs);
 
 const fallbackBackground = `data:image/svg+xml;base64,${Buffer.from('<svg width="600" height="315" xmlns="http://www.w3.org/2000/svg"><rect width="600" height="315" fill="#05060a"/></svg>').toString('base64')}`;
+
+export function renderMapPreview(mapKey: string, origin: string): Promise<Result<ArrayBuffer, PreviewError>> {
+  return mapPreviewCache.getOrLoad(mapKey, async () => {
+    const fontsPending = loadFonts(origin);
+    const mapResult = (await fetchMapPreviewData(mapKey)).mapError(
+      (error) =>
+        new PreviewError({
+          message: error.message,
+          status: error.status === 404 ? 404 : 502,
+          cause: error,
+        }),
+    );
+    if (mapResult.isErr()) return Result.err(mapResult.error);
+    const data = mapResult.value;
+    const coverUrl = data.versions[0].coverURL;
+    const [cover, logo] = await Promise.all([
+      fetchImageDataUrl(coverUrl),
+      publicImageDataUrl('beatsaver.svg', 'image/svg+xml', origin),
+    ]);
+    return renderCardPng(
+      () => (
+        <MapPreviewCard
+          data={data}
+          images={{
+            background: cover === null ? fallbackBackground : blurredBackground(coverUrl, cover),
+            cover,
+            avatar: null,
+            flag: null,
+            logo,
+          }}
+        />
+      ),
+      fontsPending,
+    );
+  });
+}
+
+export function renderPartyPreview(
+  playerId: string,
+  origin: string,
+  hints: PartyPreviewHints = { playerName: null, avatarUrl: null },
+): Promise<Result<PartyPreviewImage, PreviewError>> {
+  const cacheKey = JSON.stringify([playerId, hints.playerName, hints.avatarUrl]);
+  return partyPreviewCache.getOrLoad(
+    cacheKey,
+    async () => {
+      const fontsPending = loadFonts(origin);
+      const logoPending = publicImageDataUrl('scoresaber.svg', 'image/svg+xml', origin);
+      let playerName = hints.playerName;
+      let avatarUrl = hints.avatarUrl;
+      if (playerName === null) {
+        const playerResult = await fetchPartyPreviewPlayer(playerId);
+        if (playerResult.isErr() && playerResult.error.status === 404) {
+          return Result.err(
+            new PreviewError({
+              message: playerResult.error.message,
+              status: 404,
+              cause: playerResult.error,
+            }),
+          );
+        }
+        if (playerResult.isOk()) {
+          playerName = playerResult.value.name;
+          avatarUrl = playerResult.value.avatar;
+        }
+      }
+      const [avatar, logo] = await Promise.all([
+        avatarUrl === null || avatarUrl === ''
+          ? Promise.resolve(null)
+          : fetchImageDataUrl(avatarUrl, undefined, partyAssetTimeoutMs),
+        logoPending,
+      ]);
+      const rendered = await renderCardPng(
+        () => (
+          <PartyPreviewCard
+            playerName={playerName}
+            images={{
+              background: avatar ?? fallbackBackground,
+              cover: null,
+              avatar,
+              flag: null,
+              logo,
+            }}
+          />
+        ),
+        fontsPending,
+      );
+      return rendered.map((data) => ({
+        data,
+        degraded: playerName === null || (avatarUrl !== null && avatarUrl !== '' && avatar === null),
+      }));
+    },
+    (preview) => (preview.degraded ? partyFallbackTtlMs : partyPreviewTtlMs),
+  );
+}
+
+export function renderReplayPreview(scoreId: string, origin: string): Promise<Result<ArrayBuffer, PreviewError>> {
+  return replayPreviewCache.getOrLoad(scoreId, async () => {
+    const fontsPending = loadFonts(origin);
+    const scoreResult = (await fetchReplayPreviewScore(scoreId)).mapError(
+      (error) =>
+        new PreviewError({
+          message: error.message,
+          status: error.status === 404 ? 404 : 502,
+          cause: error,
+        }),
+    );
+    if (scoreResult.isErr()) return Result.err(scoreResult.error);
+    const data = scoreResult.value;
+    const flagPath = flagFile(data.score.player.country);
+    const [playerResult, cover, avatar, flag, logo] = await Promise.all([
+      fetchScoreSaberPlayer(data.score.player.id),
+      fetchImageDataUrl(data.leaderboard.map.coverUrl),
+      fetchImageDataUrl(data.score.player.avatar),
+      flagPath === null ? Promise.resolve(null) : publicImageDataUrl(flagPath, 'image/png', origin),
+      publicImageDataUrl('scoresaber.svg', 'image/svg+xml', origin),
+    ]);
+    return renderCardPng(
+      () => (
+        <ReplayPreviewCard
+          data={data}
+          player={playerResult.isOk() ? playerResult.value : null}
+          images={{
+            background: cover === null ? fallbackBackground : blurredBackground(data.leaderboard.map.coverUrl, cover),
+            cover,
+            avatar,
+            flag,
+            logo,
+          }}
+        />
+      ),
+      fontsPending,
+    );
+  });
+}
+
+async function renderCardPng(
+  createElement: () => ReactNode,
+  fontsPending: Promise<SatoriOptions['fonts']>,
+): Promise<Result<ArrayBuffer, PreviewError>> {
+  return Result.gen(async function* () {
+    const fonts = yield* Result.await(
+      Result.tryPromise({
+        try: () => fontsPending,
+        catch: (cause) =>
+          new PreviewError({
+            message: 'preview fonts unavailable',
+            status: 500,
+            cause,
+          }),
+      }),
+    );
+    const rendered = yield* Result.await(
+      Result.tryPromise({
+        try: async () => {
+          const svg = await satori(createElement(), {
+            ...previewSize,
+            fonts,
+            loadAdditionalAsset: loadFallbackAsset,
+          });
+          return Uint8Array.from(new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng()).buffer;
+        },
+        catch: (cause) =>
+          new PreviewError({
+            message: 'preview rendering failed',
+            status: 500,
+            cause,
+          }),
+      }),
+    );
+    return Result.ok(rendered);
+  });
+}
 
 let fontsPromise: Promise<SatoriOptions['fonts']> | null = null;
 
@@ -71,11 +229,8 @@ const publicDirs = [join(process.cwd(), 'public'), join(process.cwd(), '.output'
 
 async function readPublicFile(path: string) {
   for (const dir of publicDirs) {
-    try {
-      return await readFile(join(dir, path));
-    } catch {
-      continue;
-    }
+    const result = await Result.tryPromise(() => readFile(join(dir, path)));
+    if (result.isOk()) return result.value;
   }
   return null;
 }
@@ -134,33 +289,27 @@ const fallbackFamilies = new Map<string, string | string[]>(
   }),
 );
 
-const fallbackFontCache = new Map<string, CacheEntry<ArrayBuffer | null>>();
-const emojiCache = new Map<string, CacheEntry<string | null>>();
-
 async function fetchFallbackFont(family: string, text: string) {
   const key = `${family}:${text}`;
-  const cached = cacheGet(fallbackFontCache, key);
+  const cached = fallbackFontCache.get(key);
   if (cached !== undefined) return cached;
-  let data: ArrayBuffer | null = null;
-  try {
+  const loaded = await Result.tryPromise(async () => {
     const css = await fetch(
       `https://fonts.googleapis.com/css2?family=${family.replaceAll(' ', '+')}&text=${encodeURIComponent(text)}`,
       { signal: AbortSignal.timeout(10_000) },
     );
-    const src = css.ok ? /src: url\((.+?)\) format\('(?:opentype|truetype)'\)/.exec(await css.text())?.[1] : undefined;
-    if (src !== undefined) {
-      const font = await fetch(src, { signal: AbortSignal.timeout(10_000) });
-      // google answers with an html error page when the family lacks the glyphs
-      if (font.ok) {
-        const raw = await font.arrayBuffer();
-        const tag = raw.byteLength >= 4 ? new DataView(raw).getUint32(0) : 0;
-        if (tag === 0x00010000 || tag === 0x4f54544f || tag === 0x74727565) data = raw;
-      }
-    }
-  } catch {
-    data = null;
-  }
-  cacheSet(fallbackFontCache, key, data, fallbackCacheLimit, fallbackTtlMs);
+    if (!css.ok) return null;
+    const src = /src: url\((.+?)\) format\('(?:opentype|truetype)'\)/.exec(await css.text())?.[1];
+    if (src === undefined) return null;
+    const font = await fetch(src, { signal: AbortSignal.timeout(10_000) });
+    // google answers with an html error page when the family lacks the glyphs
+    if (!font.ok) return null;
+    const raw = await font.arrayBuffer();
+    const tag = raw.byteLength >= 4 ? new DataView(raw).getUint32(0) : 0;
+    return tag === 0x00010000 || tag === 0x4f54544f || tag === 0x74727565 ? raw : null;
+  });
+  const data = loaded.isOk() ? loaded.value : null;
+  fallbackFontCache.set(key, data);
   return data;
 }
 
@@ -177,12 +326,12 @@ function emojiFile(segment: string) {
 async function loadFallbackAsset(code: string, segment: string): Promise<string | SatoriOptions['fonts']> {
   if (code === 'emoji') {
     const file = emojiFile(segment);
-    const cached = cacheGet(emojiCache, file);
+    const cached = emojiCache.get(file);
     if (cached !== undefined) return cached ?? '';
     const dataUrl = await fetchImageDataUrl(
       `https://cdn.jsdelivr.net/gh/jdecked/twemoji@16.0.1/assets/svg/${file}.svg`,
     );
-    cacheSet(emojiCache, file, dataUrl, fallbackCacheLimit, fallbackTtlMs);
+    emojiCache.set(file, dataUrl);
     return dataUrl ?? '';
   }
   const families = code.split('|').flatMap((part) => fallbackFamilies.get(part) ?? []);
@@ -210,7 +359,7 @@ async function publicImageDataUrl(path: string, type: string, origin: string) {
   return fetchImageDataUrl(`/${path}`, origin);
 }
 
-function sniffImageType(data: Buffer) {
+function sniffImageType(data: Uint8Array) {
   if (data.length > 4 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) {
     return 'image/png';
   }
@@ -220,21 +369,20 @@ function sniffImageType(data: Buffer) {
 }
 
 async function fetchImageDataUrl(url: string, origin?: string, timeoutMs = 10_000) {
-  try {
+  const result = await Result.tryPromise(async () => {
     const target = new URL(url, origin);
     if (target.protocol !== 'https:' && target.origin !== origin) return null;
     const response = await fetch(target, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) return null;
-    const data = Buffer.from(await response.arrayBuffer());
+    const data = await response.bytes();
     const declared = response.headers.get('content-type')?.split(';')[0]?.trim();
     const type = sniffImageType(data) ?? declared ?? '';
     if (!type.startsWith('image/')) return null;
-    return `data:${type};base64,${data.toString('base64')}`;
-  } catch {
-    return null;
-  }
+    return `data:${type};base64,${data.toBase64()}`;
+  });
+  return result.isOk() ? result.value : null;
 }
 
 function flagFile(country: string) {
@@ -246,7 +394,7 @@ function flagFile(country: string) {
 }
 
 function blurredBackground(coverUrl: string, coverDataUrl: string) {
-  const cached = cacheGet(backgroundCache, coverUrl);
+  const cached = backgroundCache.get(coverUrl);
   if (cached !== undefined) return cached;
   const svg =
     `<svg width="600" height="315" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">` +
@@ -256,7 +404,7 @@ function blurredBackground(coverUrl: string, coverDataUrl: string) {
     `</svg>`;
   const rendered = new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng();
   const dataUrl = `data:image/png;base64,${Buffer.from(rendered).toString('base64')}`;
-  cacheSet(backgroundCache, coverUrl, dataUrl, backgroundCacheLimit, previewTtlMs);
+  backgroundCache.set(coverUrl, dataUrl);
   return dataUrl;
 }
 
@@ -307,7 +455,7 @@ function Chip({
   background: string;
   border: string;
   color: string;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
     <div
@@ -436,6 +584,7 @@ function ReplayPreviewCard({
 
       <div
         style={{
+          position: 'relative',
           display: 'flex',
           alignItems: 'center',
           width: '100%',
@@ -644,9 +793,7 @@ function ReplayPreviewCard({
             ) : (
               <Stat label="SCORE" value={integerFormat.format(score.modifiedScore)} color="#f2f3f7" />
             )}
-            {showRank ? (
-              <Stat label="RANK" value={`#${integerFormat.format(score.rank)}`} color="#f2f3f7" />
-            ) : null}
+            {showRank ? <Stat label="RANK" value={`#${integerFormat.format(score.rank)}`} color="#f2f3f7" /> : null}
           </div>
         </div>
       </div>
@@ -654,457 +801,126 @@ function ReplayPreviewCard({
   );
 }
 
-export async function renderMapPreview(mapKey: string, origin: string): Promise<Result<ArrayBuffer, PreviewError>> {
-  const cached = cacheGet(mapPreviewCache, mapKey);
-  if (cached !== undefined) return Result.ok(cached);
-
-  const fontsPending = loadFonts(origin);
-  const mapResult = (await fetchMapPreviewData(mapKey)).mapError(
-    (error) =>
-      new PreviewError({
-        message: error.message,
-        status: error.status === 404 ? 404 : 502,
-        cause: error,
-      }),
-  );
-  if (mapResult.isErr()) return Result.err(mapResult.error);
-  const data = mapResult.value;
-  const coverUrl = data.versions[0].coverURL;
-  const [cover, logo] = await Promise.all([
-    fetchImageDataUrl(coverUrl),
-    publicImageDataUrl('beatsaver.svg', 'image/svg+xml', origin),
-  ]);
-
-  return Result.gen(async function* () {
-    const fonts = yield* Result.await(
-      Result.tryPromise({
-        try: () => fontsPending,
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview fonts unavailable',
-            status: 500,
-            cause,
-          }),
-      }),
-    );
-    const rendered = yield* Result.await(
-      Result.tryPromise({
-        try: async () => {
-          const background = cover === null ? fallbackBackground : blurredBackground(coverUrl, cover);
-          const images: PreviewImages = {
-            background,
-            cover,
-            avatar: null,
-            flag: null,
-            logo,
-          };
-          const svg = await satori(<MapPreviewCard data={data} images={images} />, {
-            ...previewSize,
-            fonts,
-            loadAdditionalAsset: loadFallbackAsset,
-          });
-          return Uint8Array.from(new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng()).buffer;
-        },
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview rendering failed',
-            status: 500,
-            cause,
-          }),
-      }),
-    );
-    cacheSet(mapPreviewCache, mapKey, rendered, previewCacheLimit, previewTtlMs);
-    return Result.ok(rendered);
-  });
-}
-
-interface PartyPreviewHints {
-  playerName: string | null;
-  avatarUrl: string | null;
-}
-
-interface PartyPreviewImage {
-  data: ArrayBuffer;
-  degraded: boolean;
-}
-
-async function renderUncachedPartyPreview(
-  playerId: string,
+export function renderBeatLeaderReplayPreview(
+  scoreId: string,
   origin: string,
-  hints: PartyPreviewHints,
-  cacheKey: string,
-) {
-  const fontsPending = loadFonts(origin);
-  const logoPending = publicImageDataUrl('scoresaber.svg', 'image/svg+xml', origin);
-  let playerName = hints.playerName;
-  let avatarUrl = hints.avatarUrl;
-  if (playerName === null) {
-    const playerResult = await fetchPartyPreviewPlayer(playerId);
-    if (playerResult.isErr() && playerResult.error.status === 404) {
-      return Result.err(
+): Promise<Result<ArrayBuffer, PreviewError>> {
+  return replayPreviewCache.getOrLoad(`bl:${scoreId}`, async () => {
+    const fontsPending = loadFonts(origin);
+    const { fetchBeatLeaderReplayPreviewData } = await import('./replay-preview-bl-data.server');
+    const scoreResult = (await fetchBeatLeaderReplayPreviewData(scoreId)).mapError(
+      (error) =>
         new PreviewError({
-          message: playerResult.error.message,
-          status: 404,
-          cause: playerResult.error,
+          message: error.message,
+          status: error.status === 404 ? 404 : 502,
+          cause: error,
         }),
-      );
-    }
-    if (playerResult.isOk()) {
-      playerName = playerResult.value.name;
-      avatarUrl = playerResult.value.avatar;
-    }
-  }
-  const [avatar, logo] = await Promise.all([
-    avatarUrl === null || avatarUrl === ''
-      ? Promise.resolve(null)
-      : fetchImageDataUrl(avatarUrl, undefined, partyAssetTimeoutMs),
-    logoPending,
-  ]);
-
-  return Result.gen(async function* () {
-    const fonts = yield* Result.await(
-      Result.tryPromise({
-        try: () => fontsPending,
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview fonts unavailable',
-            status: 500,
-            cause,
-          }),
-      }),
     );
-    const rendered = yield* Result.await(
-      Result.tryPromise({
-        try: async () => {
-          const images: PreviewImages = {
-            background: avatar ?? fallbackBackground,
-            cover: null,
-            avatar,
-            flag: null,
-            logo,
-          };
-          const svg = await satori(<PartyPreviewCard playerName={playerName} images={images} />, {
-            ...previewSize,
-            fonts,
-            loadAdditionalAsset: loadFallbackAsset,
-          });
-          return Uint8Array.from(new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng()).buffer;
+    if (scoreResult.isErr()) return Result.err(scoreResult.error);
+    const raw = scoreResult.value;
+    const flagPath = flagFile(raw.player.country);
+    const [cover, avatar, flag, logo] = await Promise.all([
+      fetchImageDataUrl(raw.song.cover),
+      fetchImageDataUrl(raw.player.avatar),
+      flagPath === null ? Promise.resolve(null) : publicImageDataUrl(flagPath, 'image/png', origin),
+      publicImageDataUrl('beatleader.svg', 'image/svg+xml', origin),
+    ]);
+    // Map BeatLeader data to the ReplayPreviewScore shape for the shared card
+    const data: ReplayPreviewScore = {
+      leaderboard: {
+        difficulty: { difficulty: raw.difficulty.value },
+        map: {
+          coverUrl: raw.song.cover,
+          levelAuthorName: raw.song.mapper,
+          songAuthorName: raw.song.author,
+          songName: raw.song.name,
+          songSubName: raw.song.subName,
         },
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview rendering failed',
-            status: 500,
-            cause,
-          }),
-      }),
-    );
-    const degraded = playerName === null || (avatarUrl !== null && avatarUrl !== '' && avatar === null);
-    const preview = { data: rendered, degraded };
-    cacheSet(
-      partyPreviewCache,
-      cacheKey,
-      preview,
-      previewCacheLimit,
-      degraded ? partyFallbackTtlMs : partyPreviewTtlMs,
-    );
-    return Result.ok(preview);
-  });
-}
-
-export function renderPartyPreview(
-  playerId: string,
-  origin: string,
-  hints: PartyPreviewHints = { playerName: null, avatarUrl: null },
-): Promise<Result<PartyPreviewImage, PreviewError>> {
-  const cacheKey = JSON.stringify([playerId, hints.playerName, hints.avatarUrl]);
-  const cached = cacheGet(partyPreviewCache, cacheKey);
-  if (cached !== undefined) return Promise.resolve(Result.ok(cached));
-  const pending = partyPreviewRequests.get(cacheKey);
-  if (pending !== undefined) return pending;
-  const request = renderUncachedPartyPreview(playerId, origin, hints, cacheKey);
-  partyPreviewRequests.set(cacheKey, request);
-  void request.then(
-    () => {
-      partyPreviewRequests.delete(cacheKey);
-    },
-    () => {
-      partyPreviewRequests.delete(cacheKey);
-    },
-  );
-  return request;
-}
-
-export async function renderReplayPreview(scoreId: string, origin: string): Promise<Result<ArrayBuffer, PreviewError>> {
-  const cached = cacheGet(replayPreviewCache, scoreId);
-  if (cached !== undefined) return Result.ok(cached);
-
-  const fontsPending = loadFonts(origin);
-  const scoreResult = (await fetchReplayPreviewScore(scoreId)).mapError(
-    (error) =>
-      new PreviewError({
-        message: error.message,
-        status: error.status === 404 ? 404 : 502,
-        cause: error,
-      }),
-  );
-  if (scoreResult.isErr()) return Result.err(scoreResult.error);
-  const data = scoreResult.value;
-
-  const flagPath = flagFile(data.score.player.country);
-  const [playerResult, cover, avatar, flag, logo] = await Promise.all([
-    fetchScoreSaberPlayer(data.score.player.id),
-    fetchImageDataUrl(data.leaderboard.map.coverUrl),
-    fetchImageDataUrl(data.score.player.avatar),
-    flagPath === null ? Promise.resolve(null) : publicImageDataUrl(flagPath, 'image/png', origin),
-    publicImageDataUrl('scoresaber.svg', 'image/svg+xml', origin),
-  ]);
-
-  return Result.gen(async function* () {
-    const fonts = yield* Result.await(
-      Result.tryPromise({
-        try: () => fontsPending,
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview fonts unavailable',
-            status: 500,
-            cause,
-          }),
-      }),
-    );
-    const rendered = yield* Result.await(
-      Result.tryPromise({
-        try: async () => {
-          const background =
-            cover === null ? fallbackBackground : blurredBackground(data.leaderboard.map.coverUrl, cover);
-          const images: PreviewImages = {
-            background,
+        realm: { stars: raw.difficulty.stars },
+      },
+      score: {
+        accuracy: raw.accuracy,
+        badCuts: raw.badCuts,
+        fullCombo: raw.fullCombo,
+        missedNotes: raw.missedNotes,
+        modifiedScore: raw.modifiedScore,
+        pp: raw.pp,
+        rank: raw.rank,
+        player: {
+          avatar: raw.player.avatar,
+          country: raw.player.country,
+          id: raw.player.id,
+          name: raw.player.name,
+        },
+      },
+    };
+    const player = {
+      id: raw.player.id,
+      name: raw.player.name,
+      avatar: raw.player.avatar,
+      country: raw.player.country,
+      rank: raw.player.rank > 0 ? raw.player.rank : undefined,
+      countryRank: raw.player.countryRank > 0 ? raw.player.countryRank : undefined,
+    };
+    return renderCardPng(
+      () => (
+        <ReplayPreviewCard
+          titleText="BeatLeader Replay"
+          accentColor="#f97316"
+          data={data}
+          player={player}
+          images={{
+            background: cover === null ? fallbackBackground : blurredBackground(raw.song.cover, cover),
             cover,
             avatar,
             flag,
             logo,
-          };
-          const svg = await satori(
-            <ReplayPreviewCard data={data} player={playerResult.isOk() ? playerResult.value : null} images={images} />,
-            { ...previewSize, fonts, loadAdditionalAsset: loadFallbackAsset },
-          );
-          return Uint8Array.from(new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng()).buffer;
-        },
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview rendering failed',
-            status: 500,
-            cause,
-          }),
-      }),
+          }}
+        />
+      ),
+      fontsPending,
     );
-    cacheSet(replayPreviewCache, scoreId, rendered, previewCacheLimit, previewTtlMs);
-    return Result.ok(rendered);
   });
 }
 
-export async function renderBeatLeaderReplayPreview(
-  scoreId: string,
-  origin: string,
-): Promise<Result<ArrayBuffer, PreviewError>> {
-  const cached = cacheGet(replayPreviewCache, `bl:${scoreId}`);
-  if (cached !== undefined) return Result.ok(cached);
-
-  const fontsPending = loadFonts(origin);
-  const { fetchBeatLeaderReplayPreviewData } = await import('./replay-preview-bl-data.server');
-  const scoreResult = (await fetchBeatLeaderReplayPreviewData(scoreId)).mapError(
-    (error) =>
-      new PreviewError({
-        message: error.message,
-        status: error.status === 404 ? 404 : 502,
-        cause: error,
-      }),
-  );
-  if (scoreResult.isErr()) return Result.err(scoreResult.error);
-  const raw = scoreResult.value;
-
-  const flagPath = flagFile(raw.player.country);
-  const [cover, avatar, flag, logo] = await Promise.all([
-    fetchImageDataUrl(raw.song.cover),
-    fetchImageDataUrl(raw.player.avatar),
-    flagPath === null ? Promise.resolve(null) : publicImageDataUrl(flagPath, 'image/png', origin),
-    publicImageDataUrl('beatleader.svg', 'image/svg+xml', origin),
-  ]);
-
-  return Result.gen(async function* () {
-    const fonts = yield* Result.await(
-      Result.tryPromise({
-        try: () => fontsPending,
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview fonts unavailable',
-            status: 500,
-            cause,
-          }),
-      }),
+export function renderSsrReplayPreview(scoreId: string, origin: string): Promise<Result<ArrayBuffer, PreviewError>> {
+  return replayPreviewCache.getOrLoad(`ssr:${scoreId}`, async () => {
+    const fontsPending = loadFonts(origin);
+    const { fetchSsrReplayPreviewData } = await import('./replay-preview-ssr-data.server');
+    const scoreResult = (await fetchSsrReplayPreviewData(scoreId)).mapError(
+      (error) =>
+        new PreviewError({
+          message: error.message,
+          status: error.status === 404 ? 404 : 502,
+          cause: error,
+        }),
     );
-    const rendered = yield* Result.await(
-      Result.tryPromise({
-        try: async () => {
-          const background = cover === null ? fallbackBackground : blurredBackground(raw.song.cover, cover);
-
-          // Map BeatLeader data to the ReplayPreviewScore shape for the shared card
-          const data: ReplayPreviewScore = {
-            leaderboard: {
-              difficulty: { difficulty: raw.difficulty.value },
-              map: {
-                coverUrl: raw.song.cover,
-                levelAuthorName: raw.song.mapper,
-                songAuthorName: raw.song.author,
-                songName: raw.song.name,
-                songSubName: raw.song.subName,
-              },
-              realm: { stars: raw.difficulty.stars },
-            },
-            score: {
-              accuracy: raw.accuracy,
-              badCuts: raw.badCuts,
-              fullCombo: raw.fullCombo,
-              missedNotes: raw.missedNotes,
-              modifiedScore: raw.modifiedScore,
-              pp: raw.pp,
-              rank: raw.rank,
-              player: {
-                avatar: raw.player.avatar,
-                country: raw.player.country,
-                id: raw.player.id,
-                name: raw.player.name,
-              },
-            },
-          };
-          const player = {
-            id: raw.player.id,
-            name: raw.player.name,
-            avatar: raw.player.avatar,
-            country: raw.player.country,
-            rank: raw.player.rank > 0 ? raw.player.rank : undefined,
-            countryRank: raw.player.countryRank > 0 ? raw.player.countryRank : undefined,
-          };
-          const images: PreviewImages = {
-            background,
+    if (scoreResult.isErr()) return Result.err(scoreResult.error);
+    const data = scoreResult.value;
+    const flagPath = flagFile(data.score.player.country);
+    const [cover, avatar, flag, logo] = await Promise.all([
+      fetchImageDataUrl(data.leaderboard.map.coverUrl),
+      fetchImageDataUrl(data.score.player.avatar),
+      flagPath === null ? Promise.resolve(null) : publicImageDataUrl(flagPath, 'image/png', origin),
+      publicImageDataUrl('scoresaber.svg', 'image/svg+xml', origin),
+    ]);
+    return renderCardPng(
+      () => (
+        <ReplayPreviewCard
+          titleText="ScoreSaber Replay"
+          showRank={false}
+          data={data}
+          player={null}
+          images={{
+            background: cover === null ? fallbackBackground : blurredBackground(data.leaderboard.map.coverUrl, cover),
             cover,
             avatar,
             flag,
             logo,
-          };
-          const svg = await satori(
-            <ReplayPreviewCard
-              titleText="BeatLeader Replay"
-              accentColor="#f97316"
-              data={data}
-              player={player}
-              images={images}
-            />,
-            { ...previewSize, fonts, loadAdditionalAsset: loadFallbackAsset },
-          );
-          return Uint8Array.from(new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng()).buffer;
-        },
-        catch: (cause) =>
-          new PreviewError({
-            message: 'preview rendering failed',
-            status: 500,
-            cause,
-          }),
-      }),
+          }}
+        />
+      ),
+      fontsPending,
     );
-    cacheSet(replayPreviewCache, `bl:${scoreId}`, rendered, previewCacheLimit, previewTtlMs);
-    return Result.ok(rendered);
-  });
-}
-
-export async function renderSsrReplayPreview(
-  scoreId: string,
-  origin: string,
-): Promise<Result<ArrayBuffer, PreviewError>> {
-  const cacheKey = `ssr:${scoreId}`;
-  const cached = cacheGet(replayPreviewCache, cacheKey);
-  if (cached !== undefined) return Result.ok(cached);
-
-  const fontsPending = loadFonts(origin);
-  const { fetchSsrReplayPreviewData } =
-    await import("./replay-preview-ssr-data.server");
-  const scoreResult = (await fetchSsrReplayPreviewData(scoreId)).mapError(
-    (error) =>
-      new PreviewError({
-        message: error.message,
-        status: error.status === 404 ? 404 : 502,
-        cause: error,
-      }),
-  );
-  if (scoreResult.isErr()) return Result.err(scoreResult.error);
-  const data = scoreResult.value;
-
-  const flagPath = flagFile(data.score.player.country);
-  const [cover, avatar, flag, logo] = await Promise.all([
-    fetchImageDataUrl(data.leaderboard.map.coverUrl),
-    fetchImageDataUrl(data.score.player.avatar),
-    flagPath === null
-      ? Promise.resolve(null)
-      : publicImageDataUrl(flagPath, "image/png", origin),
-    publicImageDataUrl("scoresaber.svg", "image/svg+xml", origin),
-  ]);
-
-  return Result.gen(async function* () {
-    const fonts = yield* Result.await(
-      Result.tryPromise({
-        try: () => fontsPending,
-        catch: (cause) =>
-          new PreviewError({
-            message: "preview fonts unavailable",
-            status: 500,
-            cause,
-          }),
-      }),
-    );
-    const rendered = yield* Result.await(
-      Result.tryPromise({
-        try: async () => {
-          const background =
-            cover === null
-              ? fallbackBackground
-              : blurredBackground(data.leaderboard.map.coverUrl, cover);
-          const images: PreviewImages = {
-            background,
-            cover,
-            avatar,
-            flag,
-            logo,
-          };
-          const svg = await satori(
-            <ReplayPreviewCard
-              titleText="ScoreSaber Replay"
-              showRank={false}
-              data={data}
-              player={null}
-              images={images}
-            />,
-            { ...previewSize, fonts, loadAdditionalAsset: loadFallbackAsset },
-          );
-          return Uint8Array.from(
-            new Resvg(svg, { font: { loadSystemFonts: false } })
-              .render()
-              .asPng(),
-          ).buffer;
-        },
-        catch: (cause) =>
-          new PreviewError({
-            message: "preview rendering failed",
-            status: 500,
-            cause,
-          }),
-      }),
-    );
-    cacheSet(
-      replayPreviewCache,
-      cacheKey,
-      rendered,
-      previewCacheLimit,
-      previewTtlMs,
-    );
-    return Result.ok(rendered);
   });
 }

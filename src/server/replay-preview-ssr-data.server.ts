@@ -1,7 +1,7 @@
-import { z } from "zod";
+import { z } from 'zod';
 
-import { env } from "../env";
-import { requestJson } from "../sources/http";
+import { env } from '../env';
+import { requestJson } from '../sources/http';
 
 const difficultyValues: Record<string, number> = {
   Easy: 1,
@@ -41,16 +41,12 @@ const ssrPreviewScoreSchema = z.object({
 });
 
 export async function fetchSsrReplayPreviewData(scoreId: string) {
-  const result = await requestJson(
-    `${env.VITE_SSR_API_URL}/scores/${scoreId}`,
-    ssrPreviewScoreSchema,
-    {
-      source: "ssr",
-      label: `SSR score ${scoreId}`,
-      operation: "load-score-preview",
-      signal: AbortSignal.timeout(4_000),
-    },
-  );
+  const result = await requestJson(`${env.VITE_SSR_API_URL}/scores/${scoreId}`, ssrPreviewScoreSchema, {
+    source: 'ssr',
+    label: `SSR score ${scoreId}`,
+    operation: 'load-score-preview',
+    signal: AbortSignal.timeout(4_000),
+  });
   return result.map((raw) => {
     const info = raw.score.playerInfo;
     return {
@@ -77,9 +73,9 @@ export async function fetchSsrReplayPreviewData(scoreId: string) {
         rank: raw.score.rank,
         player: {
           id: raw.score.playerId,
-          name: info?.name ?? "Player",
-          avatar: info?.avatar ?? "",
-          country: info?.country ?? "",
+          name: info?.name ?? 'Player',
+          avatar: info?.avatar ?? '',
+          country: info?.country ?? '',
         },
       },
     };

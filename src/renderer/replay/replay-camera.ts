@@ -42,6 +42,8 @@ export class ReplayCameraController {
   private mode: ReplayCameraMode = DEFAULT_REPLAY_CAMERA_SETTINGS.replayCamera;
   private settings: ReplayCameraSettings = DEFAULT_REPLAY_CAMERA_SETTINGS;
   private previewCameraDistanceOverride: number | null = null;
+  private staticZoom = 1;
+  private staticFocus: Vector3 | null = null;
   private forced = false;
   private hasReplay = false;
   private hasMapNotes = false;
@@ -69,9 +71,16 @@ export class ReplayCameraController {
     this.mode = mode;
     this.applyFov();
     if (mode === 'static') {
-      this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
-      this.camera.quaternion.identity();
+      this.moveToFixedPosition();
+      if (this.staticFocus === null) this.camera.quaternion.identity();
+      else this.camera.lookAt(this.staticFocus);
     }
+  }
+
+  setStaticFocus(zoom: number, focus: Vector3 | null) {
+    this.staticZoom = zoom;
+    this.staticFocus = focus;
+    if (!this.forced) this.setMode(this.mode);
   }
 
   setSettings(settings: ReplayCameraSettings, forced: boolean, hasReplay: boolean) {
@@ -80,7 +89,7 @@ export class ReplayCameraController {
     this.hasReplay = hasReplay;
     if (forced) {
       this.applyFov();
-      this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
+      this.moveToFixedPosition();
       return;
     }
     this.setMode(hasReplay ? settings.replayCamera : 'static');
@@ -95,7 +104,7 @@ export class ReplayCameraController {
     }
     this.applyFov();
     this.reset();
-    this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
+    this.moveToFixedPosition();
     this.camera.quaternion.identity();
   }
 
@@ -105,17 +114,17 @@ export class ReplayCameraController {
       this.setMode(hasReplay ? this.settings.replayCamera : 'static');
       return;
     }
-    this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
+    this.moveToFixedPosition();
   }
 
   setMapHasNotes(hasMapNotes: boolean) {
     this.hasMapNotes = hasMapNotes;
-    if (!this.hasReplay) this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
+    if (!this.hasReplay) this.moveToFixedPosition();
   }
 
   setPreviewCameraDistanceOverride(distance: number | null) {
     this.previewCameraDistanceOverride = distance;
-    if (!this.hasReplay) this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
+    if (!this.hasReplay) this.moveToFixedPosition();
   }
 
   setAspect(aspect: number) {
@@ -165,11 +174,16 @@ export class ReplayCameraController {
     this.poseReady = true;
   }
 
+  private moveToFixedPosition() {
+    this.camera.position.set(...fixedCameraPosition(this.staticCameraDistance));
+  }
+
   private applyFov() {
     const responsive = !this.forced && this.mode !== 'static';
     this.camera.fov = responsive
       ? responsiveReplayCameraFov(this.settings.replayCameraFov, this.camera.aspect)
       : this.settings.replayCameraFov;
+    this.camera.zoom = !this.forced && this.mode === 'static' ? this.staticZoom : 1;
     this.camera.updateProjectionMatrix();
   }
 

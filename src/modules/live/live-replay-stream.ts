@@ -52,6 +52,8 @@ export function applyLiveReplayChunk(
   runtime.latestFrameTime = Math.max(runtime.latestFrameTime, replay.poses.at(-1)?.time ?? 0);
   if (
     notes.length > 0 ||
+    events.pauseEvents.length > 0 ||
+    chunk.replayExtensions.length > 0 ||
     events.scoreEvents.length > 0 ||
     events.comboEvents.length > 0 ||
     events.multiplierEvents.length > 0 ||
@@ -94,16 +96,17 @@ export function applyLiveReplayEnd(runtime: LiveRuntime, packet: ReplayStreamPac
   const end = packet.body.case === 'end' ? packet.body.value : undefined;
   if (end === undefined || !acceptLiveReplayPacket(runtime, packet)) return 'ignored';
   runtime.latestSongTime = Math.max(runtime.latestSongTime, Number(end.cursor?.songTimeMs ?? 0n) / 1000);
-  if (end.completion === ReplayCompletion.FAILED && runtime.replay !== null) {
-    runtime.replay.metadata.failTime = runtime.latestSongTime;
-  }
-  if (end.score !== undefined && runtime.replay !== null) {
-    runtime.replay.scores.push({
-      score: end.score.modifiedScore || end.score.score,
-      time: runtime.latestSongTime,
-      immediateMaxPossibleScore: end.score.maxScore || undefined,
-    });
-    runtime.replay.combos.push({ combo: end.score.combo, time: runtime.latestSongTime });
+  const replay = runtime.replay;
+  if (replay !== null) {
+    if (end.completion === ReplayCompletion.FAILED) replay.metadata.failTime = runtime.latestSongTime;
+    if (end.score !== undefined) {
+      replay.scores.push({
+        score: end.score.modifiedScore || end.score.score,
+        time: runtime.latestSongTime,
+        immediateMaxPossibleScore: end.score.maxScore || undefined,
+      });
+      replay.combos.push({ combo: end.score.combo, time: runtime.latestSongTime });
+    }
   }
   runtime.streamEnding = true;
   const waiting = end.completion === ReplayCompletion.QUIT || end.completion === ReplayCompletion.ABORTED;

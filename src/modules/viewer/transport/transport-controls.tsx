@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type WheelEvent } from 'react';
 
 import { Pause, Play, RotateCcw } from 'lucide-react';
 import { useTranslations } from 'use-intl';
@@ -6,7 +6,7 @@ import { useTranslations } from 'use-intl';
 import type { LightshowMode } from '../../../core/lighting/basic-light';
 import type { ViewerSettings } from '../../../core/viewer-settings';
 import type { TimelineMarker } from '../timeline-markers';
-import { quantizedBeatAt } from '../viewer-timeline';
+import type { TransportTime } from '../use-song-transport';
 import { BeatStepControl } from './beat-step-control';
 import { LightshowMenu } from './lightshow-menu';
 import { PlaybackSpeedMenu } from './playback-speed-menu';
@@ -28,12 +28,12 @@ interface TransportControlsProps {
   visible: boolean;
   playing: boolean;
   ended: boolean;
-  time: number;
+  time: TransportTime;
   duration: number;
   songBpm: number;
   beatStepNumerator: number;
   beatStepDenominator: number;
-  timelineShareUrl: string | null;
+  timelineShareEnabled: boolean;
   timelineCopied: 'time' | 'beat' | null;
   panel: TransportPanel | null;
   playbackRate: number;
@@ -48,11 +48,11 @@ interface TransportControlsProps {
   songVolume: number;
   hitsounds: boolean;
   hitsoundVolume: number;
-  reverseTimelineScroll: boolean;
   markers: TimelineMarker[];
   onTogglePlay: () => void;
   onSeek: (time: number) => void;
   onSeekBeats: (beats: number) => void;
+  onWheelSeek: (event: WheelEvent) => void;
   onNumeratorChange: (value: number) => void;
   onDenominatorChange: (value: number) => void;
   onCopyTimeline: (target: 'time' | 'beat') => void;
@@ -79,7 +79,7 @@ export function TransportControls({
   songBpm,
   beatStepNumerator,
   beatStepDenominator,
-  timelineShareUrl,
+  timelineShareEnabled,
   timelineCopied,
   panel,
   playbackRate,
@@ -94,11 +94,11 @@ export function TransportControls({
   songVolume,
   hitsounds,
   hitsoundVolume,
-  reverseTimelineScroll,
   markers,
   onTogglePlay,
   onSeek,
   onSeekBeats,
+  onWheelSeek,
   onNumeratorChange,
   onDenominatorChange,
   onCopyTimeline,
@@ -118,7 +118,6 @@ export function TransportControls({
   const partyT = useTranslations('watchParty');
   const readOnly = mode !== 'playback';
   const beatStep = beatStepNumerator / beatStepDenominator;
-  const displayBeat = quantizedBeatAt(time, songBpm, beatStep);
   const closePanelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   function changePanelHover(nextPanel: TransportPanel, hovered: boolean) {
@@ -143,10 +142,12 @@ export function TransportControls({
   return (
     <Card
       data-transport-controls
+      variant="glass"
+      size="toolbar"
+      reveal={visible ? 'shown' : 'hidden'}
       className={cn(
-        'fixed bottom-3 left-1/2 z-30 flex w-[min(52rem,calc(100vw-1.5rem))] -translate-x-1/2 items-center gap-2 bg-card/88 px-1.5 py-0 backdrop-blur-xl transition duration-200 max-sm:bottom-2 max-sm:grid max-sm:w-[calc(100vw-1rem)] max-sm:grid-cols-[auto_minmax(0,1fr)_auto] max-sm:gap-1.5 max-sm:p-2',
+        'fixed bottom-3 left-1/2 z-30 flex select-none w-[min(52rem,calc(100vw-1.5rem))] -translate-x-1/2 items-center max-sm:bottom-2 max-sm:grid max-sm:w-[calc(100vw-1rem)] max-sm:grid-cols-[auto_minmax(0,1fr)_auto]',
         readOnly && '!right-3 !left-[calc(var(--live-sidebar-width)+1.5rem)] !w-auto !translate-x-0 max-sm:!hidden',
-        !visible && 'pointer-events-none translate-y-2 opacity-0',
       )}
     >
       {readOnly ? (
@@ -175,21 +176,20 @@ export function TransportControls({
         duration={duration}
         songBpm={songBpm}
         beatStep={beatStep}
-        reverseScroll={reverseTimelineScroll}
         interactive={!readOnly}
         markers={markers}
         onSeek={onSeek}
-        onSeekBeats={onSeekBeats}
+        onWheel={onWheelSeek}
       />
       <Separator orientation="vertical" className="h-8 max-sm:hidden" />
       <TimelineReadout
         time={time}
         duration={duration}
-        displayBeat={displayBeat}
+        songBpm={songBpm}
         beatStep={beatStep}
         beatStepNumerator={beatStepNumerator}
         beatStepDenominator={beatStepDenominator}
-        shareUrl={timelineShareUrl}
+        shareEnabled={timelineShareEnabled}
         copied={timelineCopied}
         onCopy={onCopyTimeline}
         onSeekBeats={onSeekBeats}

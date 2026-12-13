@@ -217,10 +217,144 @@ interface V3Group {
 type V4BoxData = z.infer<typeof v4BoxDataSchema>;
 type V4Gls = z.infer<typeof v4GlsSchema>;
 
-function at<T>(items: T[], index: number, name: string): T {
-  const item = items[index];
-  if (item === undefined) throw new Error(`missing ${name} common data at index ${String(index)}`);
-  return item;
+export function parseV3Gls(input: BeatSaberJsonValue, difficulty: Difficulty): void {
+  const root = v3GlsSchema.parse(input);
+
+  for (const group of root.lightColorEventBoxGroups) {
+    const boxes = group.e.map((box): LightColorEventBox => parseBoxBase(box, box.e.map(parseColorEventV3), box.r));
+    difficulty.lightColorEventBoxGroups.push(parseGroup(group, boxes));
+  }
+
+  for (const group of root.lightRotationEventBoxGroups) {
+    const boxes = group.e.map((box): LightTransformEventBox<LightRotationEvent> => ({
+      ...parseBoxBase(box, box.l.map(parseRotationEventV3), box.s),
+      axis: box.a,
+      flip: box.r,
+    }));
+    difficulty.lightRotationEventBoxGroups.push(parseGroup(group, boxes));
+  }
+
+  for (const group of root.lightTranslationEventBoxGroups) {
+    const boxes = group.e.map((box): LightTransformEventBox<LightTranslationEvent> => ({
+      ...parseBoxBase(box, box.l.map(parseTranslationEventV3), box.s),
+      axis: box.a,
+      flip: box.r,
+    }));
+    difficulty.lightTranslationEventBoxGroups.push(parseGroup(group, boxes));
+  }
+
+  const floatEvents = root._fxEventsCollection._fl.map((event): FloatFxEvent => ({
+    relativeJsonTime: event.b,
+    value: event.v,
+    easing: event.i,
+    usePrevious: event.p,
+  }));
+  for (const group of root.vfxEventBoxGroups) {
+    const boxes = group.e.map((box) =>
+      parseBoxBase(
+        box,
+        box.l.map((index) => ({ ...at(floatEvents, index, 'float FX event') })),
+        box.s,
+      ),
+    );
+    difficulty.fxEventBoxGroups.push({ ...parseGroup(group, boxes), type: group.t });
+  }
+}
+
+export function loadV4Gls(input: BeatSaberJsonValue, difficulty: Difficulty): void {
+  const root = v4GlsSchema.parse(input);
+  const filters = root.indexFilters.map(parseIndexFilter);
+
+  difficulty.lightColorEventBoxGroups.push(
+    ...v4Groups(root, 1, root.lightColorEventBoxes, filters).map((group) => ({
+      ...group,
+      boxes: group.boxes.map((box): LightColorEventBox => ({
+        indexFilter: box.indexFilter,
+        beatDistribution: box.beatDistribution,
+        beatDistributionType: box.beatDistributionType,
+        distribution: box.distribution,
+        distributionType: box.distributionType,
+        affectFirst: box.affectFirst,
+        easing: box.easing,
+        events: box.events.map((event) => {
+          const data = at(root.lightColorEvents, event.i, 'event');
+          return {
+            relativeJsonTime: event.b,
+            color: data.c,
+            brightness: data.b,
+            easing: data.e,
+            usePrevious: data.p,
+            frequency: data.f,
+            strobeBrightness: data.sb,
+            strobeFade: data.sf,
+          };
+        }),
+      })),
+    })),
+  );
+
+  difficulty.lightRotationEventBoxGroups.push(
+    ...v4Groups(root, 2, root.lightRotationEventBoxes, filters).map((group) => ({
+      ...group,
+      boxes: group.boxes.map((box): LightTransformEventBox<LightRotationEvent> => ({
+        ...box,
+        events: box.events.map((event) => {
+          const data = at(root.lightRotationEvents, event.i, 'event');
+          return {
+            relativeJsonTime: event.b,
+            rotation: data.r,
+            direction: data.d,
+            easing: data.e,
+            loop: data.l,
+            usePrevious: data.p,
+          };
+        }),
+      })),
+    })),
+  );
+
+  difficulty.lightTranslationEventBoxGroups.push(
+    ...v4Groups(root, 3, root.lightTranslationEventBoxes, filters).map((group) => ({
+      ...group,
+      boxes: group.boxes.map((box): LightTransformEventBox<LightTranslationEvent> => ({
+        ...box,
+        events: box.events.map((event) => {
+          const data = at(root.lightTranslationEvents, event.i, 'event');
+          return {
+            relativeJsonTime: event.b,
+            translation: data.t,
+            easing: data.e,
+            usePrevious: data.p,
+          };
+        }),
+      })),
+    })),
+  );
+
+  difficulty.fxEventBoxGroups.push(
+    ...v4Groups(root, 4, root.fxEventBoxes, filters).map((group) => ({
+      ...group,
+      type: 0,
+      boxes: group.boxes.map((box): EventBox<FloatFxEvent> => ({
+        indexFilter: box.indexFilter,
+        beatDistribution: box.beatDistribution,
+        beatDistributionType: box.beatDistributionType,
+        distribution: box.distribution,
+        distributionType: box.distributionType,
+        affectFirst: box.affectFirst,
+        easing: box.easing,
+        events: box.events.map((event) => {
+          const data = at(root.floatFxEvents, event.i, 'event');
+          return {
+            relativeJsonTime: event.b,
+            value: data.v,
+            easing: data.e,
+            usePrevious: data.p,
+          };
+        }),
+      })),
+    })),
+  );
 }
 
 function parseIndexFilter(node: z.infer<typeof indexFilterSchema>): IndexFilter {
@@ -234,6 +368,29 @@ function parseIndexFilter(node: z.infer<typeof indexFilterSchema>): IndexFilter 
     seed: node.s,
     limit: node.l,
     limitAffectsType: node.d,
+  };
+}
+
+function parseBoxBase<T>(node: V3BoxBase, events: T[], distribution: number): EventBox<T> {
+  return {
+    indexFilter: parseIndexFilter(node.f),
+    beatDistribution: node.w,
+    beatDistributionType: node.d,
+    distribution,
+    distributionType: node.t,
+    affectFirst: node.b,
+    easing: node.i,
+    events,
+  };
+}
+
+function parseGroup<T>(node: V3Group, boxes: T[]): EventBoxGroup<T> {
+  return {
+    jsonTime: node.b,
+    songBpmTime: 0,
+    id: node.g,
+    boxes,
+    customData: node.customData,
   };
 }
 
@@ -273,92 +430,6 @@ function parseTranslationEventV3(node: z.infer<typeof v3TranslationEventSchema>)
   };
 }
 
-function parseBoxBase<T>(node: V3BoxBase, events: T[], distribution: number): EventBox<T> {
-  return {
-    indexFilter: parseIndexFilter(node.f),
-    beatDistribution: node.w,
-    beatDistributionType: node.d,
-    distribution,
-    distributionType: node.t,
-    affectFirst: node.b,
-    easing: node.i,
-    events,
-  };
-}
-
-function parseGroup<T>(node: V3Group, boxes: T[]): EventBoxGroup<T> {
-  return {
-    jsonTime: node.b,
-    songBpmTime: 0,
-    id: node.g,
-    boxes,
-    customData: node.customData,
-  };
-}
-
-export function parseV3Gls(input: BeatSaberJsonValue, difficulty: Difficulty): void {
-  const root = v3GlsSchema.parse(input);
-
-  for (const group of root.lightColorEventBoxGroups) {
-    const boxes = group.e.map((box): LightColorEventBox => parseBoxBase(box, box.e.map(parseColorEventV3), box.r));
-    difficulty.lightColorEventBoxGroups.push(parseGroup(group, boxes));
-  }
-
-  for (const group of root.lightRotationEventBoxGroups) {
-    const boxes = group.e.map(
-      (box): LightTransformEventBox<LightRotationEvent> => ({
-        ...parseBoxBase(box, box.l.map(parseRotationEventV3), box.s),
-        axis: box.a,
-        flip: box.r,
-      }),
-    );
-    difficulty.lightRotationEventBoxGroups.push(parseGroup(group, boxes));
-  }
-
-  for (const group of root.lightTranslationEventBoxGroups) {
-    const boxes = group.e.map(
-      (box): LightTransformEventBox<LightTranslationEvent> => ({
-        ...parseBoxBase(box, box.l.map(parseTranslationEventV3), box.s),
-        axis: box.a,
-        flip: box.r,
-      }),
-    );
-    difficulty.lightTranslationEventBoxGroups.push(parseGroup(group, boxes));
-  }
-
-  const floatEvents = root._fxEventsCollection._fl.map(
-    (event): FloatFxEvent => ({
-      relativeJsonTime: event.b,
-      value: event.v,
-      easing: event.i,
-      usePrevious: event.p,
-    }),
-  );
-  for (const group of root.vfxEventBoxGroups) {
-    const boxes = group.e.map((box) =>
-      parseBoxBase(
-        box,
-        box.l.map((index) => ({ ...at(floatEvents, index, 'float FX event') })),
-        box.s,
-      ),
-    );
-    difficulty.fxEventBoxGroups.push({ ...parseGroup(group, boxes), type: group.t });
-  }
-}
-
-function parseV4BoxData(node: V4BoxData) {
-  return {
-    beatDistribution: node.w,
-    beatDistributionType: node.d,
-    distribution: node.s,
-    distributionType: node.t,
-    affectFirst: node.b,
-    easing: node.e,
-    axis: node.a,
-    flip: node.f,
-  };
-}
-
 function v4Groups(root: V4Gls, type: number, boxData: V4BoxData[], filters: IndexFilter[]) {
   return root.eventBoxGroups
     .filter((group) => group.t === type)
@@ -367,118 +438,26 @@ function v4Groups(root: V4Gls, type: number, boxData: V4BoxData[], filters: Inde
       songBpmTime: 0,
       id: group.g,
       customData: group.customData,
-      boxes: group.e.map((box) => ({
-        indexFilter: { ...at(filters, box.f, 'index filter') },
-        ...parseV4BoxData(at(boxData, box.e, 'event box')),
-        events: box.l,
-      })),
+      boxes: group.e.map((box) => {
+        const data = at(boxData, box.e, 'event box');
+        return {
+          indexFilter: { ...at(filters, box.f, 'index filter') },
+          beatDistribution: data.w,
+          beatDistributionType: data.d,
+          distribution: data.s,
+          distributionType: data.t,
+          affectFirst: data.b,
+          easing: data.e,
+          axis: data.a,
+          flip: data.f,
+          events: box.l,
+        };
+      }),
     }));
 }
 
-export function loadV4Gls(input: BeatSaberJsonValue, difficulty: Difficulty): void {
-  const root = v4GlsSchema.parse(input);
-  const filters = root.indexFilters.map(parseIndexFilter);
-
-  difficulty.lightColorEventBoxGroups.push(
-    ...v4Groups(root, 1, root.lightColorEventBoxes, filters).map((group) => ({
-      ...group,
-      boxes: group.boxes.map((box): LightColorEventBox => {
-        return {
-          indexFilter: box.indexFilter,
-          beatDistribution: box.beatDistribution,
-          beatDistributionType: box.beatDistributionType,
-          distribution: box.distribution,
-          distributionType: box.distributionType,
-          affectFirst: box.affectFirst,
-          easing: box.easing,
-          events: box.events.map((event) => {
-            const data = at(root.lightColorEvents, event.i, 'event');
-            return {
-              relativeJsonTime: event.b,
-              color: data.c,
-              brightness: data.b,
-              easing: data.e,
-              usePrevious: data.p,
-              frequency: data.f,
-              strobeBrightness: data.sb,
-              strobeFade: data.sf,
-            };
-          }),
-        };
-      }),
-    })),
-  );
-
-  difficulty.lightRotationEventBoxGroups.push(
-    ...v4Groups(root, 2, root.lightRotationEventBoxes, filters).map((group) => ({
-      ...group,
-      boxes: group.boxes.map(
-        (box): LightTransformEventBox<LightRotationEvent> => ({
-          ...box,
-          axis: box.axis,
-          flip: box.flip,
-          events: box.events.map((event) => {
-            const data = at(root.lightRotationEvents, event.i, 'event');
-            return {
-              relativeJsonTime: event.b,
-              rotation: data.r,
-              direction: data.d,
-              easing: data.e,
-              loop: data.l,
-              usePrevious: data.p,
-            };
-          }),
-        }),
-      ),
-    })),
-  );
-
-  difficulty.lightTranslationEventBoxGroups.push(
-    ...v4Groups(root, 3, root.lightTranslationEventBoxes, filters).map((group) => ({
-      ...group,
-      boxes: group.boxes.map(
-        (box): LightTransformEventBox<LightTranslationEvent> => ({
-          ...box,
-          axis: box.axis,
-          flip: box.flip,
-          events: box.events.map((event) => {
-            const data = at(root.lightTranslationEvents, event.i, 'event');
-            return {
-              relativeJsonTime: event.b,
-              translation: data.t,
-              easing: data.e,
-              usePrevious: data.p,
-            };
-          }),
-        }),
-      ),
-    })),
-  );
-
-  difficulty.fxEventBoxGroups.push(
-    ...v4Groups(root, 4, root.fxEventBoxes, filters).map((group) => ({
-      ...group,
-      type: 0,
-      boxes: group.boxes.map((box): EventBox<FloatFxEvent> => {
-        return {
-          indexFilter: box.indexFilter,
-          beatDistribution: box.beatDistribution,
-          beatDistributionType: box.beatDistributionType,
-          distribution: box.distribution,
-          distributionType: box.distributionType,
-          affectFirst: box.affectFirst,
-          easing: box.easing,
-          events: box.events.map((event) => {
-            const data = at(root.floatFxEvents, event.i, 'event');
-            return {
-              relativeJsonTime: event.b,
-              value: data.v,
-              easing: data.e,
-              usePrevious: data.p,
-            };
-          }),
-        };
-      }),
-    })),
-  );
+function at<T>(items: T[], index: number, name: string): T {
+  const item = items[index];
+  if (item === undefined) throw new Error(`missing ${name} common data at index ${String(index)}`);
+  return item;
 }

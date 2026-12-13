@@ -22,7 +22,7 @@ const tekoFontUrl = `${import.meta.env.BASE_URL}fonts/teko-medium.ttf`;
 const hudTextMaterials = new WeakMap<Text, MeshBasicMaterial>();
 export const flyingScoreBloomAlpha = 0.55;
 
-export function fixedHudMaterial(opacity = 1, color: ColorRepresentation = 0xffffff) {
+function fixedHudMaterial(opacity = 1, color: ColorRepresentation = 0xffffff) {
   const material = new MeshBasicMaterial({
     color,
     transparent: true,
@@ -67,6 +67,12 @@ export function rankFor(accuracy: number) {
   return 'E';
 }
 
+let syncingHudTexts = 0;
+
+export function hudTextSyncing() {
+  return syncingHudTexts > 0;
+}
+
 export function hudText(
   text: string,
   fontSize: number,
@@ -94,6 +100,14 @@ export function hudText(
   mesh.renderOrder = 1000;
   mesh.frustumCulled = false;
   mesh.layers.set(MAIN_ONLY_LAYER);
+  mesh.addEventListener('syncstart', () => {
+    syncingHudTexts++;
+  });
+  const finishSync = () => {
+    syncingHudTexts--;
+  };
+  mesh.addEventListener('synccomplete', finishSync);
+  mesh.addEventListener('syncerror', finishSync);
   if (sync) mesh.sync();
   return mesh;
 }

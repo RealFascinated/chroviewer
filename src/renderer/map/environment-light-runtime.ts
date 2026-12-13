@@ -1,4 +1,4 @@
-import { Color, MathUtils, ShaderMaterial, Vector3, type Object3D } from 'three';
+import { Color, MathUtils, Mesh, ShaderMaterial, Vector3, type Object3D } from 'three';
 
 import type { PointSampleContext } from '../../core/animation/point-definition';
 import { createBpmConverter, songBpmTimeToSeconds } from '../../core/beatmap/bpm';
@@ -30,11 +30,23 @@ import type {
   EnvironmentLightSegment,
   LoadedEnvironment,
 } from '../environment/environment-runtime';
+import { environmentMaterialFamily } from '../environment/materials/create-environment-material';
 import { shaderColorUniform, shaderNumberUniform, shaderUniformValue } from '../materials/shared';
 import { ChromaTrackRuntime } from './chroma-track-runtime';
 import { lightBindingKey, rebuildEnvironmentLightEventCache } from './environment-light-timeline-routing';
 import { EnvironmentTransformRuntime } from './environment-transform-runtime';
 import { menuLightshowRandom } from './menu-lightshow';
+
+const alphaUniformNames = new Map<string, string>();
+
+function alphaUniformName(colorProperty: string) {
+  let name = alphaUniformNames.get(colorProperty);
+  if (name === undefined) {
+    name = `${colorProperty}Alpha`;
+    alphaUniformNames.set(colorProperty, name);
+  }
+  return name;
+}
 
 interface GlsColorSource {
   tween: ReturnType<typeof glsColorTween>;
@@ -127,6 +139,7 @@ export class EnvironmentLightRuntime {
   >();
   private readonly latestTimelineBeats = new Map<BasicLightTimeline, number>();
   private readonly menuLightSamples = new Map<string, ResolvedBindingSample>();
+  private readonly transparentLights = new Set<ShaderMaterial>();
 
   private environment: LoadedEnvironment | null = null;
   private data: MapRenderData | null = null;
@@ -156,6 +169,19 @@ export class EnvironmentLightRuntime {
       });
     }
     if (this.data === null) this.colors = resolveColorScheme(environment.data.colorScheme);
+    this.transparentLights.clear();
+    environment.root.traverse((object) => {
+      if (!(object instanceof Mesh)) return;
+      for (const material of [object.material].flat()) {
+        if (
+          material instanceof ShaderMaterial &&
+          !material.stencilWrite &&
+          environmentMaterialFamily(material) === 'lightTubeTransparent'
+        ) {
+          this.transparentLights.add(material);
+        }
+      }
+    });
     this.chromaTracks.rebuild(environment);
     this.rebuildRuntime();
   }
@@ -228,6 +254,7 @@ export class EnvironmentLightRuntime {
       segment.end[2] = this.position.z;
     }
     this.updateDirectionalLights(beat);
+    for (const material of this.transparentLights) material.visible = material.uniforms._ColorMultiplier?.value !== 0;
   }
 
   private rebuildTimelineCaches() {
@@ -365,7 +392,7 @@ export class EnvironmentLightRuntime {
       for (const initial of runtime.initialMaterials) {
         const color = shaderColorUniform(initial.material, initial.colorProperty);
         if (color !== undefined && initial.color !== undefined) color.copy(initial.color);
-        const alpha = initial.material.uniforms[`${initial.colorProperty}Alpha`];
+        const alpha = initial.material.uniforms[alphaUniformName(initial.colorProperty)];
         if (initial.alpha !== undefined && alpha !== undefined) alpha.value = initial.alpha;
         if (initial.multiplier !== undefined && initial.material.uniforms._ColorMultiplier !== undefined) {
           initial.material.uniforms._ColorMultiplier.value = initial.multiplier;
@@ -432,10 +459,8 @@ export class EnvironmentLightRuntime {
       const colorProperty = light.colorProperty ?? '_Color';
       for (const material of light.materials) {
         const color = shaderColorUniform(material, colorProperty);
-        if (color !== undefined && light.combined?.setAlphaOnly !== true) {
-          this.setControlledMaterialColor(color, controlled.color);
-        }
-        const alpha = material.uniforms[`${colorProperty}Alpha`];
+        if (color !== undefined && light.combined?.setAlphaOnly !== true) color.setRGB(...controlled.color);
+        const alpha = material.uniforms[alphaUniformName(colorProperty)];
         if (alpha !== undefined && light.combined?.setColorOnly !== true) alpha.value = controlled.alpha;
         const multiplier = material.uniforms._ColorMultiplier;
         if (multiplier !== undefined && light.combined?.setColorOnly !== true) multiplier.value = controlled.alpha;
@@ -443,16 +468,12 @@ export class EnvironmentLightRuntime {
     }
     for (const [material, { controlled, colorProperty }] of this.glsDirectMaterials) {
       const color = shaderColorUniform(material, colorProperty);
-      if (color !== undefined) this.setControlledMaterialColor(color, controlled.color);
-      const alpha = material.uniforms[`${colorProperty}Alpha`];
+      if (color !== undefined) color.setRGB(...controlled.color);
+      const alpha = material.uniforms[alphaUniformName(colorProperty)];
       if (alpha !== undefined) alpha.value = controlled.alpha;
       const multiplier = material.uniforms._ColorMultiplier;
       if (multiplier !== undefined) multiplier.value = controlled.alpha;
     }
-  }
-
-  private setControlledMaterialColor(target: Color, color: Rgb) {
-    target.setRGB(...color);
   }
 
   private sampleCombinedMaterialLight(

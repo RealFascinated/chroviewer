@@ -47,21 +47,17 @@ export function useHitsoundPlayback({
       let badBuffer: ArrayBuffer | null = null;
 
       if (hitsoundPreset === 'custom') {
-        const [goodResult, badResult] = await Promise.all([
+        const results = await Promise.all([
           customGoodHitsound === null ? Result.ok(null) : loadCustomHitsound('good'),
           customBadHitsound === null ? Result.ok(null) : loadCustomHitsound('bad'),
         ]);
         if (controller.signal.aborted) return;
-        if (goodResult.isErr()) {
-          console.warn(goodResult.error);
+        const buffers = Result.all(results);
+        if (buffers.isErr()) {
+          console.warn(buffers.error);
           return;
         }
-        if (badResult.isErr()) {
-          console.warn(badResult.error);
-          return;
-        }
-        goodBuffer = goodResult.value;
-        badBuffer = badResult.value;
+        [goodBuffer, badBuffer] = buffers.value;
       } else if (hitsoundPreset !== 'default') {
         const response = await Result.tryPromise({
           try: () => fetch(`${import.meta.env.BASE_URL}hitsounds/${hitsoundPreset}.wav`, { signal: controller.signal }),
@@ -116,19 +112,17 @@ export function useHitsoundPlayback({
         const currentTime = clock.currentTime();
         const rate = clock.getRate();
         const scaledAudioOffset = audioOffset * rate;
-        if (!clock.isPlaying()) {
+        if (!clock.isPlaying() || !player.running()) {
           timeRef.current = currentTime - 1e-6;
           indexRef.current = firstHitsoundAfter(eventsRef.current, timeRef.current - scaledAudioOffset);
         } else {
           const horizon = Math.min(currentTime + 0.04 * rate, clock.duration);
           const events = eventsRef.current;
           let index = indexRef.current;
-          if (currentTime > timeRef.current) {
-            const nextTime = currentTime - 1e-6;
-            if (nextTime > timeRef.current) {
-              timeRef.current = nextTime;
-              index = firstHitsoundAfter(events, timeRef.current - scaledAudioOffset);
-            }
+          const nextTime = currentTime - 1e-6;
+          if (nextTime > timeRef.current) {
+            timeRef.current = nextTime;
+            index = firstHitsoundAfter(events, nextTime - scaledAudioOffset);
           }
           while (index < events.length) {
             const event = events[index];
@@ -153,7 +147,7 @@ export function useHitsoundPlayback({
     return () => {
       cancelAnimationFrame(frame);
     };
-  }, [audioOffset, clockRef, lightshowModeRef, settingsRef]);
+  }, [audioOffset, clockRef, lightshowModeRef, player, settingsRef]);
 
   useEffect(
     () => () => {
@@ -179,6 +173,10 @@ export function useHitsoundPlayback({
     player.resume();
   }
 
+  function suspend() {
+    player.suspend();
+  }
+
   function seek(time: number) {
     timeRef.current = time;
     const rate = clockRef.current?.getRate() ?? 1;
@@ -190,5 +188,6 @@ export function useHitsoundPlayback({
     load,
     resume,
     seek,
+    suspend,
   };
 }

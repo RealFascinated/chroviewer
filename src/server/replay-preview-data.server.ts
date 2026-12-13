@@ -1,10 +1,11 @@
-import { Result } from 'better-result';
 import { z } from 'zod';
 
 import { env } from '../env';
 import { requestJson } from '../sources/http';
 import type { ScoreControllerGetScoreData } from '../sources/scoresaber/generated/api-contracts';
+import type { SourceError } from '../sources/source-error';
 import type { SourceResult } from '../sources/source-types';
+import { TtlLruCache } from './preview-cache.server';
 
 export interface ReplayPreviewScore {
   leaderboard: {
@@ -52,55 +53,20 @@ const replayPreviewScoreSchema: z.ZodType<ReplayPreviewScore> = z.object({
   }),
 });
 
-const scoreCacheTtlMs = 5 * 60 * 1000;
-const scoreCacheLimit = 128;
 const scoreTimeoutMs = 4_000;
-
-interface ScoreCacheEntry {
-  expires: number;
-  score: ReplayPreviewScore;
-}
-
-const scoreCache = new Map<string, ScoreCacheEntry>();
-const scoreRequests = new Map<string, Promise<SourceResult<ReplayPreviewScore>>>();
+const scoreCache = new TtlLruCache<ReplayPreviewScore, SourceError>(128, 5 * 60 * 1000);
 
 export function fetchReplayPreviewScore(scoreId: string): Promise<SourceResult<ReplayPreviewScore>> {
-  const cached = scoreCache.get(scoreId);
-  if (cached !== undefined && cached.expires >= Date.now()) {
-    scoreCache.delete(scoreId);
-    scoreCache.set(scoreId, cached);
-    return Promise.resolve(Result.ok(cached.score));
-  }
-  if (cached !== undefined) scoreCache.delete(scoreId);
-
-  const pending = scoreRequests.get(scoreId);
-  if (pending !== undefined) return pending;
-
-  const request = requestJson(
-    `${env.VITE_SCORESABER_API_URL}/api/v2/scores/${scoreId}?includeScoreStats=false`,
-    replayPreviewScoreSchema,
-    {
-      source: 'scoresaber',
-      label: `ScoreSaber score ${scoreId}`,
-      operation: 'load-score-preview',
-      signal: AbortSignal.timeout(scoreTimeoutMs),
-    },
+  return scoreCache.getOrLoad(scoreId, () =>
+    requestJson(
+      `${env.VITE_SCORESABER_API_URL}/api/v2/scores/${scoreId}?includeScoreStats=false`,
+      replayPreviewScoreSchema,
+      {
+        source: 'scoresaber',
+        label: `ScoreSaber score ${scoreId}`,
+        operation: 'load-score-preview',
+        signal: AbortSignal.timeout(scoreTimeoutMs),
+      },
+    ),
   );
-  scoreRequests.set(scoreId, request);
-  void request.then(
-    (result) => {
-      scoreRequests.delete(scoreId);
-      if (result.isErr()) return;
-      scoreCache.delete(scoreId);
-      scoreCache.set(scoreId, { expires: Date.now() + scoreCacheTtlMs, score: result.value });
-      for (const oldest of scoreCache.keys()) {
-        if (scoreCache.size <= scoreCacheLimit) break;
-        scoreCache.delete(oldest);
-      }
-    },
-    () => {
-      scoreRequests.delete(scoreId);
-    },
-  );
-  return request;
 }

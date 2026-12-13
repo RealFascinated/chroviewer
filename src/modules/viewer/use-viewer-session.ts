@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetSta
 
 import { useTranslations } from 'use-intl';
 
-import { songBpmTimeToSeconds } from '../../core/beatmap/bpm';
+import { secondsToSongBpmTime, songBpmTimeToSeconds } from '../../core/beatmap/bpm';
 import { difficultyRank, effectiveNoteJumpSpeed } from '../../core/beatmap/info';
 import { buildHitsoundEvents } from '../../core/clock/hitsounds';
 import { isForcedLightshowMode, type LightshowMode } from '../../core/lighting/basic-light';
@@ -18,6 +18,7 @@ import {
 import { resolveEnvironmentId } from '../../renderer/environment/environment-catalog';
 import { EnvironmentLoadAborted, type EnvironmentLoadFailure } from '../../renderer/environment/environment-error';
 import type { useSongTransport } from './use-song-transport';
+import type { PendingSharedView } from './use-viewer-file-source';
 import { useViewerRenderer } from './use-viewer-renderer';
 import type { useViewerSources } from './use-viewer-sources';
 import type { ActiveSelection, DifficultyRow, ViewerPanel } from './viewer-types';
@@ -48,7 +49,10 @@ interface ViewerSessionOptions {
     | 'songBpm'
     | 'shareScoreIdBL'
   >;
-  transport: Pick<SongTransport, 'clear' | 'clockRef' | 'load' | 'play' | 'seek' | 'setHitsoundEvents'>;
+  transport: Pick<
+    SongTransport,
+    'clear' | 'clockRef' | 'load' | 'play' | 'seek' | 'setHitsoundEvents' | 'setPlaybackRate' | 'startLoop'
+  >;
 }
 
 export function useViewerSession({
@@ -106,6 +110,10 @@ export function useViewerSession({
   useEffect(() => {
     viewerRef.current?.view.setPreviewHitLine(settings.previewHitLine);
   }, [settings.previewHitLine]);
+
+  useEffect(() => {
+    viewerRef.current?.view.setShowHitboxes(settings.showHitboxes);
+  }, [settings.showHitboxes]);
 
   useEffect(() => {
     const mode: LightshowMode = settings.staticLights ? 'static' : 'full';
@@ -289,7 +297,6 @@ export function useViewerSession({
     }
     if (requestId < selectionGenerationRef.current) return;
     selectionGenerationRef.current = requestId;
-    const generation = requestId;
     viewer.view.setLightshowMode(lightshowModeRef.current);
 
     activeSelectionRef.current = {
@@ -318,7 +325,7 @@ export function useViewerSession({
     } else {
       transport.setHitsoundEvents(hitsoundEvents);
     }
-    if (clock === null || generation !== selectionGenerationRef.current) {
+    if (clock === null || requestId !== selectionGenerationRef.current) {
       if (requestId === selectionRequestRef.current) setDifficultyLoading(false);
       return;
     }
@@ -348,11 +355,14 @@ export function useViewerSession({
     }
   }
 
-  async function applyPendingView(row: DifficultyRow, beat: number | undefined) {
-    await selectDifficulty(row, beat);
-    const clock = transport.clockRef.current;
-    if (clock === null) return;
-    transport.seek(songBpmTimeToSeconds(beat ?? 0, sources.songBpm));
+  async function applyPendingView(row: DifficultyRow, pending: PendingSharedView) {
+    const time = pending.time ?? songBpmTimeToSeconds(pending.beat ?? 0, sources.songBpm);
+    await selectDifficulty(row, secondsToSongBpmTime(time, sources.songBpm));
+    if (transport.clockRef.current === null) return;
+    transport.seek(time);
+    if (pending.speed !== undefined) transport.setPlaybackRate(pending.speed);
+    if (pending.loop !== undefined) transport.startLoop(time, pending.loop);
+    else if (pending.autoplay === true) transport.play({ autoplay: true });
   }
 
   useEffect(() => {
@@ -370,9 +380,7 @@ export function useViewerSession({
       sources.rows.find((candidate) => candidate.difficulty !== undefined);
     if (row === undefined) return;
     sources.pendingSharedViewRef.current = null;
-    void applyPendingView(row, pending?.beat).then(() => {
-      if (pending?.autoplay === true) transport.play({ autoplay: true });
-    });
+    void applyPendingView(row, pending ?? {});
   }, [requestedMapRow, sources.rows, sources.songBpm, viewerReady]);
 
   function clearViewer() {
@@ -427,24 +435,22 @@ export function useViewerSession({
     disabled: row.difficulty === undefined || (sources.replayRef.current !== null && row.replayMatch !== true),
     difficulty: row.infoDifficulty?.difficulty ?? '',
   }));
-  const selectedDifficultyIndex = sources.rows.findIndex((row) => row.key === selectedKey);
-  const selectedRow = sources.rows[selectedDifficultyIndex];
-  const selectedCharacteristic = selectedRow?.infoDifficulty?.characteristic;
+  const selectedInfo = sources.rows.find((row) => row.key === selectedKey)?.infoDifficulty;
   const selectedGameMode =
-    selectedCharacteristic === undefined
+    selectedInfo === undefined
       ? null
-      : selectedCharacteristic.startsWith('Solo')
-        ? selectedCharacteristic
-        : `Solo${selectedCharacteristic}`;
+      : selectedInfo.characteristic.startsWith('Solo')
+        ? selectedInfo.characteristic
+        : `Solo${selectedInfo.characteristic}`;
   const isBeatLeaderReplay =
     sources.shareScoreIdBL !== null || sources.replayRef.current?.metadata.version.includes('BeatLeader') === true;
   const leaderboardPlatform: 'scoresaber' | 'beatleader' = isBeatLeaderReplay ? 'beatleader' : 'scoresaber';
   const leaderboard =
-    selectedRow?.infoDifficulty === undefined || selectedGameMode === null
+    selectedInfo === undefined || selectedGameMode === null
       ? undefined
       : (isBeatLeaderReplay ? sources.beatLeaderLeaderboards : sources.scoreSaberLeaderboards).find(
           (candidate) =>
-            candidate.difficulty === difficultyRank(selectedRow.infoDifficulty?.difficulty ?? '') &&
+            candidate.difficulty === difficultyRank(selectedInfo.difficulty) &&
             candidate.gameMode.toLowerCase() === selectedGameMode.toLowerCase(),
         );
   const leaderboardUrl =
@@ -473,5 +479,6 @@ export function useViewerSession({
     selectDifficulty,
     selectedKey,
     viewerReady,
+    viewerRef,
   };
 }

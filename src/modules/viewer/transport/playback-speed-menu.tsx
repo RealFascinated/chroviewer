@@ -1,6 +1,7 @@
 import { Gauge } from 'lucide-react';
 import { useFormatter, useTranslations } from 'use-intl';
 
+import { MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE } from '../../../core/clock/transport';
 import { TransportMenu } from './transport-menu';
 
 import { Slider } from '@/components/ui/slider';
@@ -22,7 +23,7 @@ export function PlaybackSpeedMenu({
 }: PlaybackSpeedMenuProps) {
   const format = useFormatter();
   const t = useTranslations('viewer.transport');
-  const sliderValue = playbackRate === 0.01 ? 0 : playbackRate;
+  const sliderValue = playbackRate === MIN_PLAYBACK_RATE ? 0 : playbackRate;
 
   return (
     <TransportMenu
@@ -30,7 +31,8 @@ export function PlaybackSpeedMenu({
       label={t('playbackSpeed')}
       icon={Gauge}
       triggerClassName="max-sm:hidden"
-      className="w-56 p-3"
+      size="md"
+      className="w-56"
       onOpenChange={onOpenChange}
       onHoverChange={onHoverChange}
     >
@@ -41,15 +43,16 @@ export function PlaybackSpeedMenu({
           })}
         </span>
         <Slider
+          className="h-6 cursor-pointer"
           variant="notched"
           orientation="horizontal"
           notchDivisor={5}
           min={0}
-          max={2}
+          max={MAX_PLAYBACK_RATE}
           step={0.05}
-          value={[sliderValue]}
-          onValueChange={([rate]) => {
-            onPlaybackRateChange(rate === 0 ? 0.01 : (rate ?? 1));
+          value={sliderValue}
+          onValueChange={(rate) => {
+            onPlaybackRateChange(rate === 0 ? MIN_PLAYBACK_RATE : rate);
           }}
         />
       </div>

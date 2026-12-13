@@ -9,11 +9,13 @@ import { isForcedLightshowMode, type LightshowMode } from '../../core/lighting/b
 import { settingsForShareCategories, type ShareSettingsCategory } from '../../core/share-link';
 import type { ViewerSettings } from '../../core/viewer-settings';
 import type { LiveTarget } from '../live/live-types';
+import type { TransportTime } from './use-song-transport';
 import { viewerSearchForShare, type ViewerShareSource } from './viewer-search';
+import { quantizedBeatAt } from './viewer-timeline';
 import type { MapIdentity, ViewerSourceLink } from './viewer-types';
 
 interface UseViewerShareOptions {
-  beat: number;
+  beatStep: number;
   lightshowMode: LightshowMode;
   liveTarget?: LiveTarget;
   mapIdentity: MapIdentity | null;
@@ -21,12 +23,14 @@ interface UseViewerShareOptions {
   scoreIdBL: string | null;
   selectedDifficulty?: InfoDifficulty;
   settings: ViewerSettings;
+  songBpm: number;
   sourceLink: ViewerSourceLink | null;
   setError: Dispatch<SetStateAction<string>>;
+  time: TransportTime;
 }
 
 export function useViewerShare({
-  beat,
+  beatStep,
   lightshowMode,
   liveTarget,
   mapIdentity,
@@ -34,8 +38,10 @@ export function useViewerShare({
   scoreIdBL,
   selectedDifficulty,
   settings,
+  songBpm,
   sourceLink,
   setError,
+  time,
 }: UseViewerShareOptions) {
   const router = useRouter();
   const t = useTranslations('viewer');
@@ -56,43 +62,34 @@ export function useViewerShare({
     [],
   );
 
-  let source: ViewerShareSource | null =
-    liveTarget === undefined
-      ? null
-      : {
+  const source: ViewerShareSource | null =
+    liveTarget !== undefined
+      ? {
           type: 'live',
           playerId: liveTarget.playerId,
           tournamentId: liveTarget.tournamentId,
           roomId: liveTarget.roomId,
           matchId: liveTarget.matchId,
-        };
-  if (source === null && scoreId !== null) source = { type: 'score', scoreId };
-  if (source === null && scoreIdBL !== null) source = { type: 'score-bl', scoreId: scoreIdBL };
-  if (source === null && sourceLink !== null) {
-    source =
-      sourceLink.type === 'map'
-        ? {
-            type: 'map',
-            mapKey: sourceLink.url,
-            ...mapSelection,
-          }
-        : { type: 'replay', replayUrl: sourceLink.url };
-  }
-  if (source === null && mapIdentity !== null) {
-    source = {
-      type: 'map',
-      mapKey: mapIdentity.key,
-      ...mapSelection,
-    };
-  }
+        }
+      : scoreId !== null
+        ? { type: 'score', scoreId }
+        : scoreIdBL !== null
+          ? { type: 'score-bl', scoreId: scoreIdBL }
+          : sourceLink?.type === 'map'
+            ? { type: 'map', mapKey: sourceLink.url, ...mapSelection }
+            : sourceLink?.type === 'replay'
+              ? { type: 'replay', replayUrl: sourceLink.url }
+              : mapIdentity !== null
+                ? { type: 'map', mapKey: mapIdentity.key, ...mapSelection }
+                : null;
 
-  function shareUrlFor(selectedCategories: readonly ShareSettingsCategory[], includeBeat: boolean) {
+  function shareUrlFor(selectedCategories: readonly ShareSettingsCategory[], includeBeat: boolean, seconds: number) {
     if (source === null) return null;
     const location = router.buildLocation({
       to: '/',
       search: viewerSearchForShare(
         source,
-        includeBeat ? beat : undefined,
+        includeBeat ? quantizedBeatAt(seconds, songBpm, beatStep) : undefined,
         settingsForShareCategories(settings, selectedCategories),
         isForcedLightshowMode(lightshowMode) ? lightshowMode : undefined,
       ),
@@ -108,7 +105,7 @@ export function useViewerShare({
   }
 
   async function copyTimelineShareLink(target: 'time' | 'beat') {
-    const url = shareUrlFor([], true);
+    const url = shareUrlFor([], true, time.get());
     if (url === null || !(await copyShareLink(url))) {
       setTimelineCopied(null);
       return;
@@ -127,8 +124,8 @@ export function useViewerShare({
     setIncludeTimecode,
     setShareCategories: setCategories,
     shareCategories: categories,
-    shareUrl: shareUrlFor(categories, includeTimecode),
+    shareUrlAt: (seconds: number) => shareUrlFor(categories, includeTimecode, seconds),
     timelineCopied,
-    timelineShareUrl: source?.type === 'live' ? null : shareUrlFor([], true),
+    timelineShareEnabled: source !== null && source.type !== 'live',
   };
 }

@@ -27,6 +27,7 @@ import {
 } from 'three';
 
 import {
+  createGlowingMaterial,
   createLightningMaterial,
   createOpaqueCloudMaterial,
   createRainMaterial,
@@ -51,48 +52,6 @@ const environmentMaterialFamilies = new WeakMap<Material, EnvironmentMaterialDat
 
 export function environmentMaterialFamily(material: Material) {
   return environmentMaterialFamilies.get(material);
-}
-
-function unityStencilFunc(value: number) {
-  switch (value) {
-    case 1:
-      return NeverStencilFunc;
-    case 2:
-      return LessStencilFunc;
-    case 3:
-      return EqualStencilFunc;
-    case 4:
-      return LessEqualStencilFunc;
-    case 5:
-      return GreaterStencilFunc;
-    case 6:
-      return NotEqualStencilFunc;
-    case 7:
-      return GreaterEqualStencilFunc;
-    default:
-      return AlwaysStencilFunc;
-  }
-}
-
-function unityStencilOp(value: number) {
-  switch (value) {
-    case 1:
-      return ZeroStencilOp;
-    case 2:
-      return ReplaceStencilOp;
-    case 3:
-      return IncrementStencilOp;
-    case 4:
-      return DecrementStencilOp;
-    case 5:
-      return InvertStencilOp;
-    case 6:
-      return IncrementWrapStencilOp;
-    case 7:
-      return DecrementWrapStencilOp;
-    default:
-      return KeepStencilOp;
-  }
 }
 
 export function createEnvironmentMaterial(
@@ -120,6 +79,9 @@ export function createEnvironmentMaterial(
     case 'lightTubeTransparent':
     case 'fakeGlow':
       material = shader = createLightEnvironmentMaterial(data, context, color);
+      break;
+    case 'glowing':
+      material = shader = createGlowingMaterial(color, data.colors._Color?.[3] ?? 1);
       break;
     case 'customParticles':
       material = shader = createParticleEnvironmentMaterial(data, context, color);
@@ -203,10 +165,8 @@ export function createEnvironmentMaterial(
       break;
     }
     case 'mirror': {
-      const dirtData = data.keywords.includes('DIRT') ? data.textures?._DirtTex : undefined;
-      const dirtTexture = dirtData === undefined ? undefined : context.textures?.get(dirtData.asset);
-      const normalData = data.textures?._NormalTex;
-      const normalTexture = normalData === undefined ? undefined : context.textures?.get(normalData.asset);
+      const dirt = data.keywords.includes('DIRT') ? materialTexture(data, context, '_DirtTex') : undefined;
+      const normal = materialTexture(data, context, '_NormalTex');
       const textureScrolling = data.colors._TextureScrolling ?? [0, 0, 0, 0];
       const detailNormalScrolling = data.colors._DetailNormalTexScrolling ?? [0, 0, 0, 0];
       material = shader = createMirrorMaterial(
@@ -214,20 +174,11 @@ export function createEnvironmentMaterial(
         context.reflectionTexture,
         color,
         data.floats._ReflectionIntensity ?? 0.5,
-        dirtData === undefined || dirtTexture === undefined
+        dirt === undefined ? undefined : { ...dirt, intensity: data.floats._DirtIntensity ?? 1 },
+        normal === undefined
           ? undefined
           : {
-              texture: dirtTexture,
-              scale: dirtData.scale,
-              offset: dirtData.offset,
-              intensity: data.floats._DirtIntensity ?? 1,
-            },
-        normalData === undefined || normalTexture === undefined
-          ? undefined
-          : {
-              texture: normalTexture,
-              scale: normalData.scale,
-              offset: normalData.offset,
+              ...normal,
               intensity: data.floats._BumpIntensity ?? 0.1,
               scrolling: [textureScrolling[0], textureScrolling[1]],
               detailScrolling: [detailNormalScrolling[0], detailNormalScrolling[1]],
@@ -272,7 +223,7 @@ export function createEnvironmentMaterial(
       !isTransparentLight &&
       data.family !== 'stencil' &&
       data.family !== 'rain' &&
-      data.floats._ZWrite !== 0);
+      (data.floats._CustomZWrite ?? data.floats._ZWrite) !== 0);
   const stencilComp = data.floats._StencilComp ?? 8;
   const stencilPass = data.floats._StencilPass ?? 0;
   if (stencilComp !== 8 || stencilPass !== 0) {
@@ -283,4 +234,46 @@ export function createEnvironmentMaterial(
   }
   environmentMaterialFamilies.set(material, data.family);
   return { material, shader };
+}
+
+function unityStencilFunc(value: number) {
+  switch (value) {
+    case 1:
+      return NeverStencilFunc;
+    case 2:
+      return LessStencilFunc;
+    case 3:
+      return EqualStencilFunc;
+    case 4:
+      return LessEqualStencilFunc;
+    case 5:
+      return GreaterStencilFunc;
+    case 6:
+      return NotEqualStencilFunc;
+    case 7:
+      return GreaterEqualStencilFunc;
+    default:
+      return AlwaysStencilFunc;
+  }
+}
+
+function unityStencilOp(value: number) {
+  switch (value) {
+    case 1:
+      return ZeroStencilOp;
+    case 2:
+      return ReplaceStencilOp;
+    case 3:
+      return IncrementStencilOp;
+    case 4:
+      return DecrementStencilOp;
+    case 5:
+      return InvertStencilOp;
+    case 6:
+      return IncrementWrapStencilOp;
+    case 7:
+      return DecrementWrapStencilOp;
+    default:
+      return KeepStencilOp;
+  }
 }

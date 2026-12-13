@@ -1,4 +1,5 @@
 import {
+  Color,
   Matrix4,
   Mesh,
   PlaneGeometry,
@@ -7,6 +8,7 @@ import {
   ShaderMaterial,
   TextureLoader,
   Vector3,
+  Vector4,
   type BufferGeometry,
   type Camera,
   type Group,
@@ -17,6 +19,7 @@ import {
 import type { PointSampleContext } from '../../core/animation/point-definition';
 import { secondsToSongBpmTime, songBpmTimeToSeconds } from '../../core/beatmap/bpm';
 import { BOMB_COLOR, type ColorScheme, type Rgb } from '../../core/colors';
+import type { NoodleBeatmapData, NoodleObjectData } from '../../core/noodle-data';
 import { noodleTrackControlsTime, sampleNoodlePlayerTrack, type NoodleTransform } from '../../core/noodle-runtime';
 import { NOTE_Y_OFFSET, Y_OFFSET, Z_OFFSET } from '../../core/placement/grid';
 import {
@@ -60,7 +63,7 @@ import {
   createObstacleMaterial,
   createObstacleOutlineMaterial,
 } from '../materials/map-object-materials';
-import { linearColor, shaderColorUniform, shaderUniformValue } from '../materials/shared';
+import { linearColor, shaderColorUniform, shaderNumberUniform, shaderUniformValue } from '../materials/shared';
 import { AFTER_SCREEN_DISPLACEMENT_LAYER, SCREEN_DISPLACEMENT_LAYER } from '../mirror/planar-mirror';
 import { NoteLookRotation } from '../note-look-rotation';
 import { createNoteReflection } from '../note-reflection';
@@ -86,6 +89,7 @@ import {
   sampleNoodleRenderObject,
 } from './noodle-object-runtime';
 import { NoodleObjectTransform } from './noodle-object-transform';
+import { NoteHitboxes } from './note-hitboxes';
 
 interface ArcEntry {
   mesh: Mesh<BufferGeometry, ShaderMaterial>;
@@ -113,13 +117,28 @@ const zAxis = new Vector3(0, 0, 1);
 const yAxis = new Vector3(0, 1, 0);
 const mapPlayerCenter = new Vector3(0, 1.7, 0);
 const degToRad = Math.PI / 180;
-const noteModelScale = 1;
 const previewRotationFps = 90;
 const white: Rgb = [1, 1, 1];
 const unitScale: Rgb = [1, 1, 1];
 
+function createWindowIndex(
+  items: readonly { enterBeat: number; despawnBeat: number; noodle?: NoodleObjectData }[],
+  noodle: NoodleBeatmapData,
+) {
+  return new ActiveWindowIndex(
+    items.length,
+    (index) => items[index]?.enterBeat ?? Infinity,
+    (index) => {
+      const item = items[index];
+      return noodleTrackControlsTime(item?.noodle, noodle) ? Infinity : (item?.despawnBeat ?? -Infinity);
+    },
+    true,
+  );
+}
+
 export class MapObjectRenderer {
   private readonly hitLine = new Mesh(new PlaneGeometry(2.5, 0.025), createHitLineMaterial());
+  private readonly hitboxes = new NoteHitboxes();
   private readonly noteReflection = createNoteReflection();
   private readonly sliderMistNoise = new TextureLoader().load(
     `${import.meta.env.BASE_URL}textures/slider-mist-noise.png`,
@@ -146,7 +165,12 @@ export class MapObjectRenderer {
     scale: this.scale,
   };
   private readonly noodleObjectTransform = new NoodleObjectTransform();
+  private readonly arcColor = new Color();
   private readonly wallEdgeScale: [number, number, number] = [1, 1, 1];
+  private readonly displacementViewProjection = new Matrix4();
+  private readonly displacementClip = new Matrix4();
+  private readonly displacementCorner = new Vector4();
+  private readonly displacementRegion = { minX: 0, minY: 0, maxX: 1, maxY: 1 };
   private readonly noteLookStates = new Map<NoteInstance, NoteLookState>();
 
   private data: MapRenderData | null = null;
@@ -164,12 +188,13 @@ export class MapObjectRenderer {
   private wallFrames: InstancedGroup | null = null;
   private wallFakeGlows: InstancedGroup | null = null;
   private wallCoreLowMaterial: Material | null = null;
-  private wallCoreHighMaterial: Material | null = null;
+  private wallCoreHighMaterial: ShaderMaterial | null = null;
   private wallCoreEntries: WallCoreEntry[] = [];
   private screenDisplacementEffects = true;
   private previewHitNotes = true;
   private previewHitLine = false;
   private previewNotesLookAtPlayer = false;
+  private showHitboxes = false;
   private instanceGroups: InstancedGroup[] = [];
   private arcEntries: ArcEntry[] = [];
   private noteReplayWindows: ActiveWindowIndex | null = null;
@@ -196,7 +221,7 @@ export class MapObjectRenderer {
     this.hitLine.geometry.rotateX(-Math.PI / 2);
     this.hitLine.position.set(0, 0.01, -Z_OFFSET);
     this.hitLine.visible = false;
-    this.root.add(this.hitLine);
+    this.root.add(this.hitLine, this.hitboxes.root);
   }
 
   setMap(data: MapRenderData, colors: ColorScheme) {
@@ -306,6 +331,7 @@ export class MapObjectRenderer {
       this.wallFakeGlows,
     ];
     for (const group of this.instanceGroups) this.root.add(group.mesh);
+    this.hitboxes.setCapacity(data.capacity.notes + data.capacity.chainLinks, data.capacity.bombs);
     this.setScreenDisplacementEffects(this.screenDisplacementEffects);
 
     this.arcEntries = data.arcs.map((arc) => {
@@ -321,51 +347,11 @@ export class MapObjectRenderer {
       this.root.add(mesh);
       return { mesh, arc };
     });
-    this.noteReplayWindows = new ActiveWindowIndex(
-      data.notes.length,
-      (index) => data.notes[index]?.enterBeat ?? Infinity,
-      (index) => {
-        const note = data.notes[index];
-        return noodleTrackControlsTime(note?.noodle, data.noodle) ? Infinity : (note?.despawnBeat ?? -Infinity);
-      },
-      true,
-    );
-    this.bombWindows = new ActiveWindowIndex(
-      data.bombs.length,
-      (index) => data.bombs[index]?.enterBeat ?? Infinity,
-      (index) => {
-        const bomb = data.bombs[index];
-        return noodleTrackControlsTime(bomb?.noodle, data.noodle) ? Infinity : (bomb?.despawnBeat ?? -Infinity);
-      },
-      true,
-    );
-    this.linkReplayWindows = new ActiveWindowIndex(
-      data.chainLinks.length,
-      (index) => data.chainLinks[index]?.enterBeat ?? Infinity,
-      (index) => {
-        const link = data.chainLinks[index];
-        return noodleTrackControlsTime(link?.noodle, data.noodle) ? Infinity : (link?.despawnBeat ?? -Infinity);
-      },
-      true,
-    );
-    this.wallWindows = new ActiveWindowIndex(
-      data.walls.length,
-      (index) => data.walls[index]?.enterBeat ?? Infinity,
-      (index) => {
-        const wall = data.walls[index];
-        return noodleTrackControlsTime(wall?.noodle, data.noodle) ? Infinity : (wall?.despawnBeat ?? -Infinity);
-      },
-      true,
-    );
-    this.arcWindows = new ActiveWindowIndex(
-      data.arcs.length,
-      (index) => data.arcs[index]?.enterBeat ?? Infinity,
-      (index) => {
-        const arc = data.arcs[index];
-        return noodleTrackControlsTime(arc?.noodle, data.noodle) ? Infinity : (arc?.despawnBeat ?? -Infinity);
-      },
-      true,
-    );
+    this.noteReplayWindows = createWindowIndex(data.notes, data.noodle);
+    this.bombWindows = createWindowIndex(data.bombs, data.noodle);
+    this.linkReplayWindows = createWindowIndex(data.chainLinks, data.noodle);
+    this.wallWindows = createWindowIndex(data.walls, data.noodle);
+    this.arcWindows = createWindowIndex(data.arcs, data.noodle);
   }
 
   setColors(colors: ColorScheme) {
@@ -412,6 +398,13 @@ export class MapObjectRenderer {
     this.invalidate();
   }
 
+  setShowHitboxes(enabled: boolean) {
+    if (enabled === this.showHitboxes) return;
+    this.showHitboxes = enabled;
+    this.hitboxes.root.visible = enabled;
+    this.invalidate();
+  }
+
   setPreviewHitLine(enabled: boolean) {
     if (enabled === this.previewHitLine) return;
     this.previewHitLine = enabled;
@@ -423,8 +416,64 @@ export class MapObjectRenderer {
     this.noteLookStates.clear();
   }
 
-  get wallsVisible() {
-    return (this.wallCores?.mesh.count ?? 0) > 0 || (this.legacySolidWallCores?.mesh.count ?? 0) > 0;
+  wallDisplacementRegion(camera: Camera) {
+    const walls = this.wallCores;
+    const material = this.wallCoreHighMaterial;
+    if (walls === null || material === null || walls.mesh.material !== material || walls.mesh.count === 0) return null;
+    const region = this.displacementRegion;
+    region.minX = region.minY = Number.POSITIVE_INFINITY;
+    region.maxX = region.maxY = Number.NEGATIVE_INFINITY;
+    const strength = shaderNumberUniform(material, '_WallDisplacementStrength') ?? 0;
+    const tintToWhite = shaderNumberUniform(material, '_WallTintToWhite') ?? 0;
+    const alphas = walls.mesh.geometry.getAttribute('instanceColorAlpha');
+    const geometry = walls.mesh.geometry;
+    if (geometry.boundingBox === null) geometry.computeBoundingBox();
+    const bounds = geometry.boundingBox;
+    if (bounds === null) return null;
+    const viewProjection = this.displacementViewProjection.multiplyMatrices(
+      camera.projectionMatrix,
+      camera.matrixWorldInverse,
+    );
+    const corner = this.displacementCorner;
+    for (let index = 0; index < walls.mesh.count; index++) {
+      const clip = walls.mesh.getMatrixAt(index, this.displacementClip);
+      clip.premultiply(walls.mesh.matrixWorld).premultiply(viewProjection);
+      let minW = Number.POSITIVE_INFINITY;
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (let cornerIndex = 0; cornerIndex < 8; cornerIndex++) {
+        corner
+          .set(
+            cornerIndex & 1 ? bounds.max.x : bounds.min.x,
+            cornerIndex & 2 ? bounds.max.y : bounds.min.y,
+            cornerIndex & 4 ? bounds.max.z : bounds.min.z,
+            1,
+          )
+          .applyMatrix4(clip);
+        if (!(corner.w > 0)) return this.fullDisplacementRegion();
+        minW = Math.min(minW, corner.w);
+        minX = Math.min(minX, corner.x / corner.w);
+        minY = Math.min(minY, corner.y / corner.w);
+        maxX = Math.max(maxX, corner.x / corner.w);
+        maxY = Math.max(maxY, corner.y / corner.w);
+      }
+      const alpha = alphas.getX(index);
+      const reach = (0.5 * strength * Math.abs(alpha + (1 - alpha) * tintToWhite)) / minW;
+      region.minX = Math.min(region.minX, minX * 0.5 + 0.5 - reach);
+      region.minY = Math.min(region.minY, minY * 0.5 + 0.5 - reach);
+      region.maxX = Math.max(region.maxX, maxX * 0.5 + 0.5 + reach);
+      region.maxY = Math.max(region.maxY, maxY * 0.5 + 0.5 + reach);
+    }
+    return region;
+  }
+
+  private fullDisplacementRegion() {
+    const region = this.displacementRegion;
+    region.minX = region.minY = 0;
+    region.maxX = region.maxY = 1;
+    return region;
   }
 
   update(now: number, replayView: ReplayView, context?: PointSampleContext) {
@@ -439,11 +488,32 @@ export class MapObjectRenderer {
     const replayTime = songBpmTimeToSeconds(now, data.songBpm);
     const movementState = data.movementStateAt(now);
     for (const group of this.instanceGroups) group.begin();
+    this.hitboxes.begin();
     const replayLoaded = replayView.hasReplay;
     const hitPreviewNotes = !replayLoaded && this.previewHitNotes;
     this.hitLine.visible = !replayLoaded && this.previewHitLine;
-    const poseFrames = replayView.poseFrames;
 
+    this.updateNotes(now, replayTime, data, colors, movementState, replayView, replayLoaded, hitPreviewNotes, context);
+    this.updateBombs(now, replayTime, data, movementState, context);
+    this.updateChainLinks(now, replayTime, data, colors, movementState, hitPreviewNotes, context);
+    this.updateWalls(now, data, colors, movementState, context);
+    this.updateArcs(now, data, colors, movementState, context);
+
+    for (const group of this.instanceGroups) group.end();
+    this.hitboxes.end();
+  }
+
+  private updateNotes(
+    now: number,
+    replayTime: number,
+    data: MapRenderData,
+    colors: ColorScheme,
+    movementState: SpawnState,
+    replayView: ReplayView,
+    replayLoaded: boolean,
+    hitPreviewNotes: boolean,
+    context?: PointSampleContext,
+  ) {
     const activeNotes = this.noteReplayWindows?.at(now) ?? [];
     for (let colorIndex = 0; colorIndex < 2; colorIndex++) {
       for (const index of activeNotes) {
@@ -480,16 +550,15 @@ export class MapObjectRenderer {
             replayTime,
             data,
             movementState,
-            poseFrames,
+            replayView.poseFrames,
             replayView.headPosition,
             replayView,
-            noteModelScale,
             noodle.time !== undefined,
             noodle,
             context,
           );
         } else {
-          this.composeAt(note, movementBeat, x, y, rotation, noteModelScale, true, movementState);
+          this.composeAt(note, movementBeat, x, y, rotation, true, movementState);
           const spawnBeat = currentSpawnBeat(note, movementState);
           const preJumpPosition =
             now < spawnBeat && noodle.definitePosition !== undefined
@@ -512,6 +581,7 @@ export class MapObjectRenderer {
           note.customColor ?? (note.colorIndex === 1 ? colors.rightNote : colors.leftNote),
         );
         if (bodyDissolve > 0) this.noteBodies[colorIndex]?.push(this.matrix, color, bodyDissolve, index + 1);
+        if (this.showHitboxes && interactable) this.hitboxes.pushNote(this.matrix, note.dot);
         const faceVisible =
           noodle.dissolveArrow !== undefined || movementBeat < currentSpawnBeat(note, movementState) + duration * 0.75;
         if (arrowDissolve > 0 && faceVisible) {
@@ -527,7 +597,15 @@ export class MapObjectRenderer {
         }
       }
     }
+  }
 
+  private updateBombs(
+    now: number,
+    replayTime: number,
+    data: MapRenderData,
+    movementState: SpawnState,
+    context?: PointSampleContext,
+  ) {
     for (const index of this.bombWindows?.at(now) ?? []) {
       const bomb = data.bombs[index];
       if (bomb === undefined) continue;
@@ -544,7 +622,7 @@ export class MapObjectRenderer {
         ? bomb.y
         : bomb.startY + (bomb.y - bomb.startY) * spawnProgress(bomb, movementBeat, movementState);
       if ((noodle.dissolve ?? 1) <= 0) continue;
-      this.composeAt(bomb, movementBeat, bomb.x, y, 0, 1, true, movementState);
+      this.composeAt(bomb, movementBeat, bomb.x, y, 0, true, movementState);
       const spawnBeat = currentSpawnBeat(bomb, movementState);
       const preJumpPosition =
         now < spawnBeat && noodle.definitePosition !== undefined
@@ -560,6 +638,9 @@ export class MapObjectRenderer {
         bomb.worldRotation,
         preJumpPosition,
       );
+      if (this.showHitboxes && (noodle.interactable === undefined || noodle.interactable >= 1)) {
+        this.hitboxes.pushBomb(this.matrix);
+      }
       this.bombs?.push(
         this.matrix,
         animatedNoodleColor(noodle.color, bomb.customColor ?? BOMB_COLOR),
@@ -567,7 +648,17 @@ export class MapObjectRenderer {
         index + 1,
       );
     }
+  }
 
+  private updateChainLinks(
+    now: number,
+    replayTime: number,
+    data: MapRenderData,
+    colors: ColorScheme,
+    movementState: SpawnState,
+    hitPreviewNotes: boolean,
+    context?: PointSampleContext,
+  ) {
     const activeLinks = this.linkReplayWindows?.at(now) ?? [];
     for (let colorIndex = 0; colorIndex < 2; colorIndex++) {
       for (const index of activeLinks) {
@@ -585,7 +676,7 @@ export class MapObjectRenderer {
           (!hitPreviewNotes || !interactable || isVisibleBeforeHit(link, movementBeat));
         if (!visible || (link.replayEndTime !== undefined && replayTime >= link.replayEndTime)) continue;
         if ((noodle.dissolve ?? 1) <= 0) continue;
-        this.composeAt(link, movementBeat, link.x, y, rotation, noteModelScale, false, movementState);
+        this.composeAt(link, movementBeat, link.x, y, rotation, false, movementState);
         const spawnBeat = currentSpawnBeat(link, movementState);
         const preJumpPosition =
           now < spawnBeat && noodle.definitePosition !== undefined
@@ -607,9 +698,23 @@ export class MapObjectRenderer {
           link.customColor ?? (link.colorIndex === 1 ? colors.rightNote : colors.leftNote),
         );
         this.links[colorIndex]?.push(this.matrix, color, noodle.dissolve ?? 1, index + 1);
+        if (this.showHitboxes && interactable) {
+          this.hitboxes.pushChainLink(
+            this.matrix,
+            currentUnitsPerBeat(link, movementState) * link.timeToPrevColorNoteBeats,
+          );
+        }
       }
     }
+  }
 
+  private updateWalls(
+    now: number,
+    data: MapRenderData,
+    colors: ColorScheme,
+    movementState: SpawnState,
+    context?: PointSampleContext,
+  ) {
     let wallCoreCount = 0;
     for (const index of this.wallWindows?.at(now) ?? []) {
       const wall = data.walls[index];
@@ -720,7 +825,15 @@ export class MapObjectRenderer {
     for (const core of this.wallCoreEntries) {
       this.wallCores?.push(core.matrix, core.color, core.dissolve, core.cutoutSeed, core.uvScale);
     }
+  }
 
+  private updateArcs(
+    now: number,
+    data: MapRenderData,
+    colors: ColorScheme,
+    movementState: SpawnState,
+    context?: PointSampleContext,
+  ) {
     for (const index of this.arcWindows?.current ?? []) {
       const entry = this.arcEntries[index];
       if (entry !== undefined) entry.mesh.visible = false;
@@ -742,10 +855,7 @@ export class MapObjectRenderer {
       this.position.set(0, NOTE_Y_OFFSET, -headAhead);
       this.quaternion.identity();
       this.noodleObjectTransform.applyWorldRotation(this.pose, arc.worldRotation);
-      entry.mesh.position.copy(this.position);
-      entry.mesh.quaternion.copy(this.quaternion);
       this.scale.set(1, 1, 1);
-      entry.mesh.scale.copy(this.scale);
       const arcSpawnBeat = arc.headBeat - hjdBeats;
       const preJumpPosition =
         now < arcSpawnBeat && noodle.definitePosition !== undefined
@@ -770,8 +880,13 @@ export class MapObjectRenderer {
         noodle.color,
         arc.customColor ?? (arc.colorIndex === 1 ? colors.rightNote : colors.leftNote),
       );
-      const linear = linearColor(color);
-      shaderUniformValue(entry.mesh.material, '_ArcColor')?.set(linear.r, linear.g, linear.b, noodle.color?.[3] ?? 1);
+      this.arcColor.setRGB(...color).convertSRGBToLinear();
+      shaderUniformValue(entry.mesh.material, '_ArcColor')?.set(
+        this.arcColor.r,
+        this.arcColor.g,
+        this.arcColor.b,
+        noodle.color?.[3] ?? 1,
+      );
       const nowBeat = entry.mesh.material.uniforms._PlaybackBeat;
       const timeSeconds = entry.mesh.material.uniforms._ClockSeconds;
       const jumpBeats = entry.mesh.material.uniforms._JumpBeats;
@@ -781,7 +896,6 @@ export class MapObjectRenderer {
       if (jumpBeats !== undefined) jumpBeats.value = hjdBeats;
       if (travelPerBeat !== undefined) travelPerBeat.value = unitsPerBeat;
     }
-    for (const group of this.instanceGroups) group.end();
   }
 
   clear() {
@@ -809,6 +923,8 @@ export class MapObjectRenderer {
     this.obstacleColorMaterials = [];
     this.noteLookStates.clear();
     this.hitLine.visible = false;
+    this.hitboxes.begin();
+    this.hitboxes.end();
     this.data = null;
     this.colors = null;
     this.objectBeat = Number.NaN;
@@ -816,7 +932,8 @@ export class MapObjectRenderer {
 
   dispose() {
     this.clear();
-    this.root.remove(this.hitLine);
+    this.root.remove(this.hitLine, this.hitboxes.root);
+    this.hitboxes.dispose();
     this.hitLine.geometry.dispose();
     this.hitLine.material.dispose();
     this.noteReflection.dispose();
@@ -830,8 +947,7 @@ export class MapObjectRenderer {
     x: number,
     y: number,
     rotationDeg: number,
-    scale: number,
-    terminalRetreat = false,
+    terminalRetreat: boolean,
     movementState: SpawnState,
   ) {
     const distance = terminalRetreat
@@ -840,7 +956,7 @@ export class MapObjectRenderer {
     this.position.set(x, y, -distance);
     this.quaternion.setFromAxisAngle(zAxis, rotationDeg * degToRad);
     this.noodleObjectTransform.applyWorldRotation(this.pose, motion.worldRotation);
-    this.scale.setScalar(scale);
+    this.scale.set(1, 1, 1);
     this.matrix.compose(this.position, this.quaternion, this.scale);
   }
 
@@ -856,7 +972,6 @@ export class MapObjectRenderer {
     poseFrames: readonly ReplayPose[],
     currentHeadPosition: Vector3,
     replayView: ReplayView,
-    scale: number,
     timeControlled: boolean,
     noodle: NoodleTransform,
     context?: PointSampleContext,
@@ -870,7 +985,7 @@ export class MapObjectRenderer {
       this.advancePreviewNoteLook(state, note, noteTime, now, data, context);
     }
 
-    this.composeAt(note, now, x, y, 0, scale, true, movementState);
+    this.composeAt(note, now, x, y, 0, true, movementState);
     const spawnBeat = currentSpawnBeat(note, movementState);
     const preJumpPosition =
       now < spawnBeat && noodle.definitePosition !== undefined
@@ -949,8 +1064,8 @@ export class MapObjectRenderer {
     if (replayTime < state.lastSampleTime) this.resetNoteLookState(state, note, true);
     let poseIndex =
       state.lastSampleTime === Number.NEGATIVE_INFINITY
-        ? firstPoseAtOrAfter(poseFrames, songBpmTimeToSeconds(note.spawnBeat, data.songBpm))
-        : firstPoseAfter(poseFrames, state.lastSampleTime);
+        ? findPoseIndex(poseFrames, songBpmTimeToSeconds(note.spawnBeat, data.songBpm), false)
+        : findPoseIndex(poseFrames, state.lastSampleTime, true);
     while (!state.finished) {
       const frame = poseFrames[poseIndex];
       if (frame === undefined || frame.time > replayTime) return;
@@ -1041,7 +1156,7 @@ export class MapObjectRenderer {
       : note.startY +
         (note.y - note.startY) * jump +
         spawnFlipYOffset(note, movementBeat, note.flipYSide, movementState);
-    this.composeAt(note, movementBeat, x, y, 0, noteModelScale, true, movementState);
+    this.composeAt(note, movementBeat, x, y, 0, true, movementState);
     const spawnBeat = currentSpawnBeat(note, movementState);
     const preJumpPosition =
       now < spawnBeat && noodle.definitePosition !== undefined
@@ -1073,25 +1188,13 @@ export class MapObjectRenderer {
   }
 }
 
-function firstPoseAtOrAfter(frames: readonly ReplayPose[], time: number) {
+function findPoseIndex(frames: readonly ReplayPose[], time: number, strict: boolean) {
   let low = 0;
   let high = frames.length;
   while (low < high) {
-    const middle = Math.floor((low + high) / 2);
+    const middle = (low + high) >>> 1;
     const frame = frames[middle];
-    if (frame !== undefined && frame.time < time) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
-
-function firstPoseAfter(frames: readonly ReplayPose[], time: number) {
-  let low = 0;
-  let high = frames.length;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    const frame = frames[middle];
-    if (frame !== undefined && frame.time <= time) low = middle + 1;
+    if (frame !== undefined && (strict ? frame.time <= time : frame.time < time)) low = middle + 1;
     else high = middle;
   }
   return low;

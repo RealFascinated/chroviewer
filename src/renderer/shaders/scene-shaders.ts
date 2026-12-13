@@ -90,6 +90,16 @@ void main() {
 }
 `;
 
+export const GLOWING_SURFACE_FRAG = /* glsl */ `
+uniform float _ColorMultiplier;
+${BASE_COLOR_CHUNK}
+${ACES_CHUNK}
+void main() {
+  gl_FragColor = vec4(chroToneMap(baseColor()), _ColorMultiplier);
+  #include <colorspace_fragment>
+}
+`;
+
 export const FAKE_GLOW_FRAG = /* glsl */ `
 uniform float _ColorMultiplier;
 uniform float _BloomType;
@@ -385,7 +395,6 @@ ${FOG_CHUNK}
 ${DXT5_NORMAL_CHUNK}
 void main() {
   vec2 screenUV = vScreenPos.xy / vScreenPos.w;
-  screenUV.x = 1.0 - screenUV.x;
   #ifdef NORMAL_TEXTURE
   float scrollTime = _TimeSeconds * 0.05;
   vec2 baseNormalUv = vUv * _NormalScale + _NormalOffset + _TextureScrolling * scrollTime;

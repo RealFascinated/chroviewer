@@ -12,6 +12,7 @@ export interface ViewerSettings {
   screenDisplacementEffects: boolean;
   previewHitNotes: boolean;
   previewHitLine: boolean;
+  showHitboxes: boolean;
   previewNotesLookAtPlayer: boolean;
   renderScale: number;
   staticLights: boolean;
@@ -140,7 +141,7 @@ export const DEFAULT_REPLAY_CAMERA_SETTINGS: ReplayCameraSettings = {
   replayCameraSmoothing: true,
   replayCameraSmoothingSpeed: 4,
   replayCameraFov: 70,
-  previewCameraDistance: 4,
+  previewCameraDistance: 2,
   fixedCameraDistance: 4,
   replayCameraXOffset: 0,
   replayCameraYOffset: 0,
@@ -181,6 +182,7 @@ export const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
   screenDisplacementEffects: true,
   previewHitNotes: true,
   previewHitLine: false,
+  showHitboxes: false,
   previewNotesLookAtPlayer: false,
   renderScale: 1,
   staticLights: false,
@@ -220,16 +222,7 @@ export const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
   keepMapInfoVisible: false,
 };
 
-const storageKey = 'chroviewer.settings.v10';
-const v9StorageKey = 'chroviewer.settings.v9';
-const previousStorageKey = 'chroviewer.settings.v8';
-const v7StorageKey = 'chroviewer.settings.v7';
-const v6StorageKey = 'chroviewer.settings.v6';
-const incorrectColorStorageKey = 'chroviewer.settings.v5';
-const olderStorageKey = 'chroviewer.settings.v4';
-const legacyStorageKey = 'chroviewer.settings.v3';
-const oldestStorageKey = 'chroviewer.settings.v2';
-const originalStorageKey = 'chroviewer.settings.v1';
+const storageKey = 'chroviewer.settings.v11';
 const hexPattern = /^#[0-9a-f]{6}$/i;
 const mobileUserAgent = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i;
 
@@ -277,6 +270,7 @@ const viewerSettingsObjectSchema = z.object({
   screenDisplacementEffects: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.screenDisplacementEffects),
   previewHitNotes: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.previewHitNotes),
   previewHitLine: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.previewHitLine),
+  showHitboxes: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showHitboxes),
   previewNotesLookAtPlayer: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.previewNotesLookAtPlayer),
   renderScale: numberSetting(DEFAULT_VIEWER_SETTINGS.renderScale, 0.5, 1.5),
   staticLights: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.staticLights),
@@ -371,10 +365,6 @@ export function isMobileDevice(
   );
 }
 
-function parseStoredViewerSettings(text: string) {
-  return Result.try(() => sanitizeViewerSettings(JSON.parse(text)));
-}
-
 export function loadViewerSettings(
   storage: Pick<Storage, 'getItem'> = localStorage,
   mobile = isMobileDevice(),
@@ -382,60 +372,53 @@ export function loadViewerSettings(
   const defaults: ViewerSettings = mobile
     ? { ...DEFAULT_VIEWER_SETTINGS, graphicsQuality: 'medium' }
     : DEFAULT_VIEWER_SETTINGS;
-  const text = storage.getItem(storageKey);
-  if (text !== null) {
-    const parsed = parseStoredViewerSettings(text);
-    return parsed.isOk() ? parsed.value : defaults;
-  }
+  const migrations: readonly (readonly [string, (settings: ViewerSettings) => ViewerSettings])[] = [
+    [storageKey, (settings) => settings],
+    ['chroviewer.settings.v10', migratePreviewCameraDistance],
+    ['chroviewer.settings.v9', migrateFromV9],
+    ['chroviewer.settings.v8', migrateFromV9],
+    ['chroviewer.settings.v7', migrateFromV9],
+    ['chroviewer.settings.v6', migrateFromV9],
+    ['chroviewer.settings.v5', (settings) => migrateFromV9(migrateIncorrectDefaultColors(settings))],
+    ['chroviewer.settings.v4', (settings) => migrateFromV9(migrateLegacyColorOverrides(settings))],
+    ['chroviewer.settings.v3', (settings) => migrateFromV9(migrateLegacyColorOverrides(settings))],
+    [
+      'chroviewer.settings.v2',
+      (settings) => {
+        const migrated = migrateFromV9(migrateLegacyColorOverrides(settings));
+        return migrated.graphicsQuality === 'medium'
+          ? { ...migrated, graphicsQuality: defaults.graphicsQuality }
+          : migrated;
+      },
+    ],
+    [
+      'chroviewer.settings.v1',
+      (settings) => {
+        const migrated = migrateFromV9(migrateLegacyColorOverrides(settings));
+        return migrated.graphicsQuality === 'high'
+          ? { ...migrated, graphicsQuality: defaults.graphicsQuality }
+          : migrated;
+      },
+    ],
+  ];
 
-  for (const key of [v9StorageKey, previousStorageKey, v7StorageKey, v6StorageKey]) {
+  for (const [key, migrate] of migrations) {
     const text = storage.getItem(key);
     if (text === null) continue;
-    const parsed = parseStoredViewerSettings(text);
-    return parsed.isOk() ? resetSaberSettings(parsed.value) : defaults;
+    const parsed = Result.try(() => sanitizeViewerSettings(JSON.parse(text)));
+    return parsed.isOk() ? migrate(parsed.value) : defaults;
   }
-
-  const incorrectColorText = storage.getItem(incorrectColorStorageKey);
-  if (incorrectColorText !== null) {
-    const parsed = parseStoredViewerSettings(incorrectColorText);
-    if (parsed.isErr()) return defaults;
-    return resetSaberSettings(migrateIncorrectDefaultColors(parsed.value));
-  }
-
-  const olderText = storage.getItem(olderStorageKey);
-  if (olderText !== null) {
-    const parsed = parseStoredViewerSettings(olderText);
-    if (parsed.isErr()) return defaults;
-    return resetSaberSettings(migrateLegacyColorOverrides(parsed.value));
-  }
-
-  const legacyText = storage.getItem(legacyStorageKey);
-  if (legacyText !== null) {
-    const parsed = parseStoredViewerSettings(legacyText);
-    if (parsed.isErr()) return defaults;
-    return resetSaberSettings(migrateLegacyColorOverrides(parsed.value));
-  }
-
-  const oldestText = storage.getItem(oldestStorageKey);
-  if (oldestText !== null) {
-    const parsed = parseStoredViewerSettings(oldestText);
-    if (parsed.isErr()) return defaults;
-    const settings = resetSaberSettings(migrateLegacyColorOverrides(parsed.value));
-    return settings.graphicsQuality === 'medium'
-      ? { ...settings, graphicsQuality: defaults.graphicsQuality }
-      : settings;
-  }
-
-  const originalText = storage.getItem(originalStorageKey);
-  if (originalText === null) return defaults;
-  const parsed = parseStoredViewerSettings(originalText);
-  if (parsed.isErr()) return defaults;
-  const settings = resetSaberSettings(migrateLegacyColorOverrides(parsed.value));
-  return settings.graphicsQuality === 'high' ? { ...settings, graphicsQuality: defaults.graphicsQuality } : settings;
+  return defaults;
 }
 
-function resetSaberSettings(settings: ViewerSettings): ViewerSettings {
-  return { ...settings, ...DEFAULT_REPLAY_SABER_SETTINGS };
+function migrateFromV9(settings: ViewerSettings): ViewerSettings {
+  return migratePreviewCameraDistance({ ...settings, ...DEFAULT_REPLAY_SABER_SETTINGS });
+}
+
+function migratePreviewCameraDistance(settings: ViewerSettings): ViewerSettings {
+  return settings.previewCameraDistance === 4
+    ? { ...settings, previewCameraDistance: DEFAULT_VIEWER_SETTINGS.previewCameraDistance }
+    : settings;
 }
 
 function migrateIncorrectDefaultColors(settings: ViewerSettings): ViewerSettings {

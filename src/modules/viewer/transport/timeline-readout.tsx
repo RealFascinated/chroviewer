@@ -2,17 +2,19 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useFormatter, useLocale, useTranslations } from 'use-intl';
 
 import { formatDuration } from '../../../i18n/formats';
+import { useTransportTime, type TransportTime } from '../use-song-transport';
+import { quantizedBeatAt } from '../viewer-timeline';
 
 import { Button } from '@/components/ui/button';
 
 interface TimelineReadoutProps {
-  time: number;
+  time: TransportTime;
   duration: number;
-  displayBeat: number;
+  songBpm: number;
   beatStep: number;
   beatStepNumerator: number;
   beatStepDenominator: number;
-  shareUrl: string | null;
+  shareEnabled: boolean;
   copied: 'time' | 'beat' | null;
   onCopy: (target: 'time' | 'beat') => void;
   onSeekBeats: (beats: number) => void;
@@ -20,18 +22,19 @@ interface TimelineReadoutProps {
 }
 
 export function TimelineReadout({
-  time,
+  time: timeStore,
   duration,
-  displayBeat,
+  songBpm,
   beatStep,
   beatStepNumerator,
   beatStepDenominator,
-  shareUrl,
+  shareEnabled,
   copied,
   onCopy,
   onSeekBeats,
   interactive = true,
 }: TimelineReadoutProps) {
+  const time = useTransportTime(timeStore);
   const format = useFormatter();
   const locale = useLocale();
   const t = useTranslations('viewer.transport');
@@ -42,7 +45,7 @@ export function TimelineReadout({
   });
   const timeLabel = formatDuration(time, locale);
   const durationLabel = formatDuration(duration, locale);
-  const beatLabel = format.number(displayBeat, 'beat');
+  const beatLabel = format.number(quantizedBeatAt(time, songBpm, beatStep), 'beat');
 
   if (!interactive) {
     return (
@@ -57,12 +60,13 @@ export function TimelineReadout({
     <div className="flex w-24 shrink-0 flex-col items-center gap-0.5 text-xs leading-none tabular-nums max-sm:order-3 max-sm:w-auto">
       <Button
         type="button"
-        className="text-foreground h-4 w-full min-w-0 rounded-sm px-0.5 py-0 text-xs leading-none font-normal"
-        variant="ghost"
-        disabled={shareUrl === null}
+        className="w-full min-w-0"
+        variant="ghost-foreground"
+        size="inline"
+        disabled={!shareEnabled}
         aria-label={t('copyAtTime', { time: timeLabel })}
         title={
-          shareUrl === null ? t('localFilesUnavailable') : copied === 'time' ? t('copiedShareLink') : t('copyShareLink')
+          !shareEnabled ? t('localFilesUnavailable') : copied === 'time' ? t('copiedShareLink') : t('copyShareLink')
         }
         onClick={() => {
           onCopy('time');
@@ -94,16 +98,12 @@ export function TimelineReadout({
         </Button>
         <Button
           type="button"
-          className="text-muted-foreground h-4 min-w-0 truncate rounded-sm px-0.5 py-0 text-[11px] leading-none font-normal"
           variant="ghost"
-          disabled={shareUrl === null}
+          size="inline-xs"
+          disabled={!shareEnabled}
           aria-label={t('copyAtBeat', { beat: beatLabel })}
           title={
-            shareUrl === null
-              ? t('localFilesUnavailable')
-              : copied === 'beat'
-                ? t('copiedShareLink')
-                : t('copyShareLink')
+            !shareEnabled ? t('localFilesUnavailable') : copied === 'beat' ? t('copiedShareLink') : t('copyShareLink')
           }
           onClick={() => {
             onCopy('beat');

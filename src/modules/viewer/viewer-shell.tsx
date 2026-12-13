@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
 
 import { useRouter, useSearch } from '@tanstack/react-router';
 import {
@@ -17,6 +25,7 @@ import { useTranslations } from 'use-intl';
 
 import { difficultyRank } from '../../core/beatmap/info';
 import { isForcedLightshowMode, type LightshowMode } from '../../core/lighting/basic-light';
+import { closestCut, cutAngleTolerance, cutSlice } from '../../core/replay/cut-slice';
 import { loadViewerSettings } from '../../core/viewer-settings';
 import { environmentCatalog } from '../../renderer/environment/environment-catalog';
 import { LudusPlayState } from '../live/generated/proto/scoresaber/live/v1/common_pb';
@@ -34,11 +43,13 @@ import {
   parseWatchPartyViewerSettings,
   preserveLocalWatchPartyViewerSettings,
 } from '../watch-party/watch-party-viewer-settings';
+import { CutMarker } from './components/cut-marker';
 import { MapSummaryCard } from './components/map-summary-card';
 import { ReplayOrthoOverlay } from './components/replay-ortho-overlay';
 import { SourcePicker } from './components/source-picker';
 import { ViewerActions } from './components/viewer-actions';
 import { ViewerOverlay } from './components/viewer-overlay';
+import { useLoopCapture } from './loop-capture';
 import { buildTimelineMarkers } from './timeline-markers';
 import { TransportControls } from './transport/transport-controls';
 import { useSongTransport } from './use-song-transport';
@@ -46,7 +57,6 @@ import { useViewerControls } from './use-viewer-controls';
 import { useViewerSession } from './use-viewer-session';
 import { useViewerShare } from './use-viewer-share';
 import { useViewerSources } from './use-viewer-sources';
-import { quantizedBeatAt } from './viewer-timeline';
 import type { ViewerPanel } from './viewer-types';
 
 import { Alert } from '@/components/ui/alert';
@@ -61,6 +71,7 @@ export function ViewerShell() {
   const commonT = useTranslations('common');
   const partyT = useTranslations('watchParty');
   const partyActive = search.party !== undefined;
+  const embedded = search.embed === true;
   const [settings, setSettings] = useState(() => {
     const saved = loadViewerSettings();
     return search.lightshow === 'full-lightshow' ? { ...saved, staticLights: false } : saved;
@@ -98,6 +109,7 @@ export function ViewerShell() {
     () => !settings.liveChatCollapsed && window.matchMedia('(min-width: 40rem)').matches,
   );
   const [mobileMapCollapseRequest, setMobileMapCollapseRequest] = useState(0);
+  const [, setLiveReplayRevision] = useState(0);
   const [mobileViewport, setMobileViewport] = useState({
     chatHeight: 'min(44dvh, 20.4rem)',
     centerY: '50dvh',
@@ -178,7 +190,10 @@ export function ViewerShell() {
   const remoteActive = liveActive || partyActive;
   const live = useLiveExperience({
     appendReplayHeightEvents: session.appendLiveReplayHeightEvents,
-    appendReplayNoteEvents: session.appendLiveReplayNoteEvents,
+    appendReplayNoteEvents: (events) => {
+      session.appendLiveReplayNoteEvents(events);
+      setLiveReplayRevision((revision) => revision + 1);
+    },
     hasLiveMap: (hash) => sources.hasLiveMap(hash),
     loadLiveReplay: (hash, replay) => sources.loadLiveReplay(hash, replay),
     selectedKey: session.selectedKey,
@@ -235,6 +250,7 @@ export function ViewerShell() {
   const partyMapMatchesSource =
     party.serverState?.map !== undefined &&
     sources.mapIdentity?.hash.toLowerCase() === party.serverState.map.hash.toLowerCase();
+  const partyMapVisible = !partyActive || (party.mapReady && (partyIsHost || party.serverState?.mapRevealed === true));
   const showMapCard =
     sources.mapMeta !== null &&
     (!partyActive || (partyMapMatchesSource && (partyIsHost || party.serverState?.mapRevealed === true)));
@@ -279,15 +295,19 @@ export function ViewerShell() {
       document.removeEventListener('focusout', updateViewport);
     };
   }, []);
+  function changeLiveChatOpen(open: boolean) {
+    setLiveChatOpen(open);
+    setSettings((current) => ({ ...current, liveChatCollapsed: !open }));
+    if (open) setMobileMapCollapseRequest((request) => request + 1);
+  }
+
   useEffect(() => {
     if (!remoteActive) return;
     function openChat(event: KeyboardEvent) {
       if (event.key !== 'F8') return;
       event.preventDefault();
       setChromeVisible(true);
-      setLiveChatOpen(true);
-      setSettings((current) => ({ ...current, liveChatCollapsed: false }));
-      setMobileMapCollapseRequest((request) => request + 1);
+      changeLiveChatOpen(true);
       window.requestAnimationFrame(() => liveChatInputRef.current?.focus());
     }
     window.addEventListener('keydown', openChat, true);
@@ -316,12 +336,13 @@ export function ViewerShell() {
     setSettingsOpen((open) => !open);
   }
 
+  const beatStep = transport.beatStepNumerator / transport.beatStepDenominator;
   useViewerControls({
     activePanel,
     autoHide: remoteActive ? false : settings.autoHide,
-    beatStep: transport.beatStepNumerator / transport.beatStepDenominator,
+    beatStep,
     playing: transport.playing,
-    transportReadOnly: remoteActive,
+    transportReadOnly: remoteActive || embedded,
     setActivePanel,
     setChromeVisible,
     triggerRef,
@@ -332,13 +353,50 @@ export function ViewerShell() {
     onTogglePlay: transport.togglePlay,
   });
 
-  const beatStep = transport.beatStepNumerator / transport.beatStepDenominator;
-  const displayBeat = quantizedBeatAt(transport.time, sources.songBpm, beatStep);
+  function seekByWheel(event: ReactWheelEvent) {
+    if (remoteActive || embedded || session.selectedKey === '' || event.deltaY === 0 || event.ctrlKey || event.metaKey)
+      return;
+    transport.seekBeats(
+      Math.sign(event.deltaY) * beatStep * (settings.reverseTimelineScroll ? -1 : 1),
+      sources.songBpm,
+    );
+  }
   const selectedDifficulty = useMemo(
     () => sources.rows.find((row) => row.key === session.selectedKey)?.difficulty ?? null,
     [session.selectedKey, sources.rows],
   );
   const replay = sources.replayRef.current;
+  const markedCut = useMemo(
+    () =>
+      search.mark !== true || search.time === undefined || replay === null
+        ? undefined
+        : closestCut(replay.notes, search.time),
+    [replay, search.mark, search.time],
+  );
+  const markReach = search.loop === undefined ? 0.25 : search.loop / 4;
+  const cutSliceOverlay = useMemo(
+    () =>
+      markedCut === undefined || search.loop === undefined || search.slice !== true || replay === null
+        ? null
+        : cutSlice(markedCut, cutAngleTolerance(replay.metadata.modifiers)),
+    [markedCut, replay, search.loop, search.slice],
+  );
+  const cutMarkerRef = useRef<HTMLDivElement>(null);
+  useLoopCapture({
+    enabled: embedded && search.loop !== undefined,
+    looping: transport.looping,
+    canvasRef: session.canvasRef,
+    clockRef: transport.clockRef,
+    viewerRef: session.viewerRef,
+    markerRef: cutMarkerRef,
+    cut: markedCut,
+    reach: markReach,
+    slice: cutSliceOverlay,
+  });
+  useEffect(() => {
+    if (search.zoom === undefined) return;
+    session.viewerRef.current?.view.setStaticReplayCameraFocus(search.zoom, markedCut?.cutPoint ?? null);
+  }, [markedCut, search.zoom, session.viewerReady]);
   const replayNoteCount = replay?.notes.length ?? 0;
   const replayPauseCount = replay?.pauses.length ?? 0;
   const latestPauseDuration = replay?.pauses.at(-1)?.duration;
@@ -355,7 +413,7 @@ export function ViewerShell() {
     ],
   );
   const share = useViewerShare({
-    beat: displayBeat,
+    beatStep,
     lightshowMode,
     liveTarget: liveTarget ?? undefined,
     mapIdentity: sources.mapIdentity,
@@ -364,8 +422,10 @@ export function ViewerShell() {
     selectedDifficulty:
       mapSelectionRow?.infoDifficulty ?? sources.rows.find((row) => row.key === session.selectedKey)?.infoDifficulty,
     settings,
+    songBpm: sources.songBpm,
     sourceLink: sources.sourceLink,
     setError,
+    time: transport.time,
   });
   const liveInterruption =
     live.status === 'connecting' || live.status === 'reconnecting'
@@ -458,7 +518,7 @@ export function ViewerShell() {
     >
       <div
         className={cn(
-          'absolute inset-0 transition-[bottom] duration-300 ease-out',
+          'absolute inset-0 transition-bottom duration-300 ease-out',
           remoteActive &&
             liveChatOpen &&
             'max-sm:bottom-[calc(var(--live-mobile-chat-height)+var(--live-safe-area-bottom)+var(--live-keyboard-inset))]',
@@ -467,26 +527,32 @@ export function ViewerShell() {
         <canvas
           ref={session.canvasRef}
           className={cn(
-            'absolute inset-0 size-full transition-[filter,transform] duration-500',
-            sourcePickerVisible && 'scale-[1.01] blur-[3px]',
+            'absolute inset-0 size-full transition-filter-transform duration-500',
+            sourcePickerVisible && 'scale-[1.01] blur-2xs',
             partyActive && !partyIsHost && !(party.mapReady && party.serverState?.mapRevealed === true) && 'invisible',
           )}
           onPointerDown={() => {
             setSettingsOpen(false);
           }}
-          onWheel={(event) => {
-            if (remoteActive || session.selectedKey === '' || event.deltaY === 0 || event.ctrlKey || event.metaKey)
-              return;
-            transport.seekBeats(Math.sign(event.deltaY) * beatStep, sources.songBpm);
-          }}
+          onWheel={seekByWheel}
         />
+        {markedCut !== undefined && session.selectedKey !== '' && (
+          <CutMarker
+            clockRef={transport.clockRef}
+            cut={markedCut}
+            markerRef={cutMarkerRef}
+            reach={markReach}
+            slice={cutSliceOverlay}
+            viewerRef={session.viewerRef}
+          />
+        )}
       </div>
 
       {settings.orthoCameraEnabled &&
         sources.replayRef.current !== null &&
         session.selectedKey !== '' &&
         !isForcedLightshowMode(lightshowMode) &&
-        (!partyActive || (party.mapReady && (partyIsHost || party.serverState?.mapRevealed === true))) && (
+        partyMapVisible && (
           <ReplayOrthoOverlay
             overlayRef={session.orthoOverlayRef}
             view={settings.orthoCameraView}
@@ -535,8 +601,11 @@ export function ViewerShell() {
 
       {!liveActive && transport.audioBlocked && (
         <Button
-          className="fixed bottom-16 left-1/2 z-40 -translate-x-1/2 rounded-full shadow-xl backdrop-blur-xl max-sm:bottom-24"
+          className="fixed bottom-16 left-1/2 z-40 -translate-x-1/2 max-sm:bottom-24"
           variant="outline"
+          radius="full"
+          elevation="xl"
+          glass
           aria-label={t('clickToUnmute')}
           onClick={() => {
             void (partyActive ? party.unlockAudio() : transport.unlockAudio());
@@ -552,8 +621,7 @@ export function ViewerShell() {
           className="fixed inset-x-0 top-0 bottom-[calc(var(--live-mobile-chat-height)+var(--live-safe-area-bottom)+var(--live-keyboard-inset))] z-20 hidden max-sm:block"
           aria-hidden="true"
           onPointerDown={() => {
-            setLiveChatOpen(false);
-            setSettings((current) => ({ ...current, liveChatCollapsed: true }));
+            changeLiveChatOpen(false);
           }}
         />
       )}
@@ -589,7 +657,7 @@ export function ViewerShell() {
         }}
       />
 
-      {(showMapCard || remoteActive) && (
+      {!embedded && (showMapCard || remoteActive) && (
         <div
           className={cn(
             'fixed left-3 top-3 z-30 flex max-h-[calc(100dvh-1.5rem)] flex-col items-start gap-2 transition duration-200 max-sm:left-2 max-sm:top-2 max-sm:max-h-[calc(100dvh-1rem)]',
@@ -658,11 +726,7 @@ export function ViewerShell() {
                 chatOpen={liveChatOpen}
                 live={live}
                 playerId={liveTarget.playerId}
-                onChatOpenChange={(open) => {
-                  setLiveChatOpen(open);
-                  setSettings((current) => ({ ...current, liveChatCollapsed: !open }));
-                  if (open) setMobileMapCollapseRequest((request) => request + 1);
-                }}
+                onChatOpenChange={changeLiveChatOpen}
               />
             ) : partyActive ? (
               <WatchPartyPanel
@@ -672,129 +736,116 @@ export function ViewerShell() {
                 onLeave={() => {
                   void router.navigate({ to: '/', search: {}, replace: true });
                 }}
-                onChatOpenChange={(open) => {
-                  setLiveChatOpen(open);
-                  setSettings((current) => ({ ...current, liveChatCollapsed: !open }));
-                  if (open) setMobileMapCollapseRequest((request) => request + 1);
-                }}
+                onChatOpenChange={changeLiveChatOpen}
               />
             ) : (
               sources.replayPlayer !== null && (
-                <ReplayPlayerCard
-                  player={sources.replayPlayer}
-                  platform={
-                    sources.shareScoreIdBL !== null ||
-                    sources.replayRef.current?.metadata.version.includes('BeatLeader')
-                      ? 'beatleader'
-                      : 'scoresaber'
-                  }
-                />
+                <ReplayPlayerCard player={sources.replayPlayer} platform={session.leaderboardPlatform} />
               )
             )}
           </div>
         </div>
       )}
 
-      <ViewerActions
-        aboutOpen={activePanel === 'about'}
-        aboutTriggerVisible={!sourcePickerVisible}
-        chromeVisible={chromeVisible}
-        hasMap={showMapCard}
-        shareEnabled={!partyActive}
-        settingsOpen={settingsOpen}
-        shareCategories={share.shareCategories}
-        shareIncludeTimecode={share.includeTimecode}
-        shareOpen={activePanel === 'share'}
-        shareUrl={share.shareUrl}
-        onAboutOpenChange={(open) => {
-          setActivePanel(open ? 'about' : null);
-        }}
-        onCopyShare={share.copyShareLink}
-        onSettingsClick={toggleSettings}
-        onShareCategoriesChange={share.setShareCategories}
-        onShareIncludeTimecodeChange={share.setIncludeTimecode}
-        onShareOpenChange={(open) => {
-          setActivePanel(open ? 'share' : null);
-        }}
-      />
+      {!embedded && (
+        <ViewerActions
+          aboutOpen={activePanel === 'about'}
+          aboutTriggerVisible={!sourcePickerVisible}
+          chromeVisible={chromeVisible}
+          hasMap={showMapCard}
+          shareEnabled={!partyActive}
+          settingsOpen={settingsOpen}
+          shareCategories={share.shareCategories}
+          shareIncludeTimecode={share.includeTimecode}
+          shareOpen={activePanel === 'share'}
+          shareUrlAt={share.shareUrlAt}
+          time={transport.time}
+          onAboutOpenChange={(open) => {
+            setActivePanel(open ? 'about' : null);
+          }}
+          onCopyShare={share.copyShareLink}
+          onSettingsClick={toggleSettings}
+          onShareCategoriesChange={share.setShareCategories}
+          onShareIncludeTimecodeChange={share.setIncludeTimecode}
+          onShareOpenChange={(open) => {
+            setActivePanel(open ? 'share' : null);
+          }}
+        />
+      )}
 
-      {session.selectedKey !== '' &&
-        (!partyActive || (party.mapReady && (partyIsHost || party.serverState?.mapRevealed === true))) && (
-          <TransportControls
-            mode={partyActive ? 'party' : liveActive ? 'live' : 'playback'}
-            visible={chromeVisible}
-            playing={transport.playing}
-            ended={transport.ended}
-            time={transport.time}
-            duration={transport.duration}
-            songBpm={sources.songBpm}
-            beatStepNumerator={transport.beatStepNumerator}
-            beatStepDenominator={transport.beatStepDenominator}
-            timelineShareUrl={share.timelineShareUrl}
-            timelineCopied={share.timelineCopied}
-            panel={
-              activePanel === 'speed' ||
-              activePanel === 'lights' ||
-              activePanel === 'camera' ||
-              activePanel === 'volume'
-                ? activePanel
-                : null
-            }
-            playbackRate={transport.playbackRate}
-            lightshowMode={lightshowMode}
-            lightshowReadOnly={partyActive && !partyIsHost}
-            replayCamera={settings.replayCamera}
-            orthoCameraEnabled={settings.orthoCameraEnabled}
-            hasReplay={sources.replayRef.current !== null}
-            songMuted={settings.songMuted}
-            masterMuted={settings.masterMuted}
-            masterVolume={settings.masterVolume}
-            songVolume={settings.songVolume}
-            hitsounds={settings.hitsounds}
-            hitsoundVolume={settings.hitsoundVolume}
-            reverseTimelineScroll={settings.reverseTimelineScroll}
-            markers={timelineMarkers}
-            onTogglePlay={() => {
-              transport.togglePlay();
-            }}
-            onSeek={transport.seek}
-            onSeekBeats={(beats) => {
-              transport.seekBeats(beats, sources.songBpm);
-            }}
-            onNumeratorChange={transport.setBeatStepNumerator}
-            onDenominatorChange={transport.setBeatStepDenominator}
-            onCopyTimeline={(target) => {
-              void share.copyTimelineShareLink(target);
-            }}
-            onPanelOpenChange={(panel, open) => {
-              setActivePanel((current) => (open ? panel : current === panel ? null : current));
-            }}
-            onPlaybackRateChange={(rate) => {
-              transport.setPlaybackRate(rate);
-            }}
-            onLightshowModeChange={session.changeLightshowMode}
-            onReplayCameraChange={(replayCamera) => {
-              setSettings({ ...settings, replayCamera });
-            }}
-            onOrthoCameraEnabledChange={(orthoCameraEnabled) => {
-              setSettings((current) => ({ ...current, orthoCameraEnabled }));
-            }}
-            onMasterVolumeChange={(masterVolume) => {
-              if (settingsRef.current.masterVolume === 0 && masterVolume > 0) void transport.unlockAudio();
-              setSettings((current) => ({ ...current, masterVolume }));
-            }}
-            onSongVolumeChange={(songVolume) => {
-              if (settingsRef.current.songVolume === 0 && songVolume > 0) void transport.unlockAudio();
-              setSettings((current) => ({ ...current, songVolume }));
-            }}
-            onHitsoundVolumeChange={(hitsoundVolume) => {
-              setSettings((current) => ({ ...current, hitsoundVolume }));
-            }}
-            onToggleMasterMuted={toggleMasterMuted}
-            onToggleSongMuted={toggleSongMuted}
-            onToggleHitsounds={toggleHitsounds}
-          />
-        )}
+      {!embedded && session.selectedKey !== '' && partyMapVisible && (
+        <TransportControls
+          mode={partyActive ? 'party' : liveActive ? 'live' : 'playback'}
+          visible={chromeVisible}
+          playing={transport.playing}
+          ended={transport.ended}
+          time={transport.time}
+          duration={transport.duration}
+          songBpm={sources.songBpm}
+          beatStepNumerator={transport.beatStepNumerator}
+          beatStepDenominator={transport.beatStepDenominator}
+          timelineShareEnabled={share.timelineShareEnabled}
+          timelineCopied={share.timelineCopied}
+          panel={
+            activePanel === 'speed' || activePanel === 'lights' || activePanel === 'camera' || activePanel === 'volume'
+              ? activePanel
+              : null
+          }
+          playbackRate={transport.playbackRate}
+          lightshowMode={lightshowMode}
+          lightshowReadOnly={partyActive && !partyIsHost}
+          replayCamera={settings.replayCamera}
+          orthoCameraEnabled={settings.orthoCameraEnabled}
+          hasReplay={sources.replayRef.current !== null}
+          songMuted={settings.songMuted}
+          masterMuted={settings.masterMuted}
+          masterVolume={settings.masterVolume}
+          songVolume={settings.songVolume}
+          hitsounds={settings.hitsounds}
+          hitsoundVolume={settings.hitsoundVolume}
+          onWheelSeek={seekByWheel}
+          markers={timelineMarkers}
+          onTogglePlay={() => {
+            transport.togglePlay();
+          }}
+          onSeek={transport.seek}
+          onSeekBeats={(beats) => {
+            transport.seekBeats(beats, sources.songBpm);
+          }}
+          onNumeratorChange={transport.setBeatStepNumerator}
+          onDenominatorChange={transport.setBeatStepDenominator}
+          onCopyTimeline={(target) => {
+            void share.copyTimelineShareLink(target);
+          }}
+          onPanelOpenChange={(panel, open) => {
+            setActivePanel((current) => (open ? panel : current === panel ? null : current));
+          }}
+          onPlaybackRateChange={(rate) => {
+            transport.setPlaybackRate(rate);
+          }}
+          onLightshowModeChange={session.changeLightshowMode}
+          onReplayCameraChange={(replayCamera) => {
+            setSettings((current) => ({ ...current, replayCamera }));
+          }}
+          onOrthoCameraEnabledChange={(orthoCameraEnabled) => {
+            setSettings((current) => ({ ...current, orthoCameraEnabled }));
+          }}
+          onMasterVolumeChange={(masterVolume) => {
+            if (settingsRef.current.masterVolume === 0 && masterVolume > 0) void transport.unlockAudio();
+            setSettings((current) => ({ ...current, masterVolume }));
+          }}
+          onSongVolumeChange={(songVolume) => {
+            if (settingsRef.current.songVolume === 0 && songVolume > 0) void transport.unlockAudio();
+            setSettings((current) => ({ ...current, songVolume }));
+          }}
+          onHitsoundVolumeChange={(hitsoundVolume) => {
+            setSettings((current) => ({ ...current, hitsoundVolume }));
+          }}
+          onToggleMasterMuted={toggleMasterMuted}
+          onToggleSongMuted={toggleSongMuted}
+          onToggleHitsounds={toggleHitsounds}
+        />
+      )}
 
       {error !== '' && (
         <Alert

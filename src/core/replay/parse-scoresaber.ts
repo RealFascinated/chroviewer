@@ -1,5 +1,5 @@
-import { LZMA } from 'lzma-web/dist/lzma.js';
-import lzmaWorkerSource from 'lzma-web/dist/lzma_worker.js?raw';
+import { decompressAsync } from 'lzma-web/decompress';
+import { createWorkerLZMA } from 'lzma-web/worker';
 
 import type {
   Replay,
@@ -30,6 +30,195 @@ const extensionMagic = 0x31585353;
 const maxReplayBytes = 128 * 1024 * 1024;
 const maxListItems = 2_000_000;
 const decoder = new TextDecoder('utf-8', { fatal: true });
+
+export function hasScoreSaberReplayHeader(data: Uint8Array) {
+  return (
+    data.byteLength >= SCORESABER_REPLAY_HEADER.byteLength &&
+    SCORESABER_REPLAY_HEADER.every((byte, index) => data[index] === byte)
+  );
+}
+
+export function hasLegacyScoreSaberReplayHeader(data: Uint8Array) {
+  return (
+    data.byteLength >= SCORESABER_LEGACY_REPLAY_HEADER.byteLength &&
+    SCORESABER_LEGACY_REPLAY_HEADER.every((byte, index) => data[index] === byte)
+  );
+}
+
+export function isScoreSaberReplay(data: Uint8Array) {
+  return hasScoreSaberReplayHeader(data) || hasLegacyScoreSaberReplayHeader(data);
+}
+
+export async function parseScoreSaberReplay(data: Uint8Array) {
+  if (hasScoreSaberReplayHeader(data)) {
+    return parseScoreSaberPayload(await decompressReplay(data.subarray(SCORESABER_REPLAY_HEADER.byteLength)));
+  }
+  if (hasLegacyScoreSaberReplayHeader(data)) return parseLegacyScoreSaberPayload(await decompressReplay(data));
+  throw new Error('unsupported ScoreSaber replay file');
+}
+
+export function parseScoreSaberPayload(bytes: Uint8Array): Replay {
+  const reader = new BinaryReader(bytes);
+  const pointers = Array.from({ length: 9 }, () => reader.int32());
+  const [
+    metadataPointer,
+    posePointer,
+    heightPointer,
+    notePointer,
+    scorePointer,
+    comboPointer,
+    multiplierPointer,
+    energyPointer,
+    extensionsPointer,
+  ] = pointers;
+  if (
+    metadataPointer === undefined ||
+    posePointer === undefined ||
+    heightPointer === undefined ||
+    notePointer === undefined ||
+    scorePointer === undefined ||
+    comboPointer === undefined ||
+    multiplierPointer === undefined ||
+    energyPointer === undefined ||
+    extensionsPointer === undefined
+  ) {
+    throw new Error('ScoreSaber replay pointer table is missing');
+  }
+
+  const requiredPointers = pointers.slice(0, 8);
+  if (
+    metadataPointer < 36 ||
+    requiredPointers.some(
+      (pointer, index) =>
+        pointer < 0 || pointer >= bytes.byteLength || (index > 0 && pointer < (requiredPointers[index - 1] ?? 0)),
+    ) ||
+    (extensionsPointer !== 0 && (extensionsPointer < energyPointer || extensionsPointer >= bytes.byteLength))
+  ) {
+    throw new Error('ScoreSaber replay pointer is out of bounds');
+  }
+  const energyEnd = extensionsPointer === 0 ? bytes.byteLength : extensionsPointer;
+
+  reader.seek(metadataPointer, posePointer);
+  const replayMetadata = metadata(reader);
+  if (compareVersion(replayMetadata.version, '3.1.0') > 0) {
+    throw new Error(`unsupported ScoreSaber replay version ${replayMetadata.version}`);
+  }
+  const version3 = replayMetadata.version !== '2.0.0';
+
+  reader.seek(posePointer, heightPointer);
+  const poses = list(reader, 'pose', 92, pose);
+  reader.seek(heightPointer, notePointer);
+  const heights = list(reader, 'height', 8, height);
+  reader.seek(notePointer, scorePointer);
+  const quest = replayMetadata.platform === 'Quest';
+  const notes = list(reader, 'note', version3 ? 177 : 101, (source) => note(source, version3, quest));
+  reader.seek(scorePointer, comboPointer);
+  const scores = list(reader, 'score', version3 ? 12 : 8, (source) => score(source, version3));
+  reader.seek(comboPointer, multiplierPointer);
+  const combos = list(reader, 'combo', 8, combo);
+  reader.seek(multiplierPointer, energyPointer);
+  const multipliers = list(reader, 'multiplier', 12, multiplier);
+  reader.seek(energyPointer, energyEnd);
+  const energies = list(reader, 'energy', 8, energy);
+
+  const replay: Replay = {
+    metadata: replayMetadata,
+    poses,
+    heights,
+    notes,
+    scores,
+    combos,
+    multipliers,
+    energies,
+    pauses: [],
+    walls: [],
+  };
+  readExtensions(replay, reader, extensionsPointer, bytes.byteLength);
+  return replay;
+}
+
+export function applyScoreSaberReplayExtension(
+  replay: Replay,
+  id: string,
+  version: number,
+  payload: Uint8Array,
+  append = false,
+) {
+  if (version !== 1 || payload.byteLength === 0) return;
+  applyExtensionPayload(replay, id, version, new BinaryReader(payload), payload.byteLength, append);
+}
+
+export function parseLegacyScoreSaberPayload(bytes: Uint8Array): Replay {
+  const keyframes = parseLegacyKeyframes(bytes);
+  const poses: ReplayPose[] = [];
+  const scores: ReplayScoreEvent[] = [];
+  const combos: ReplayComboEvent[] = [];
+  const multipliers: ReplayMultiplierEvent[] = [];
+  let previousScore: number | undefined;
+  let previousCombo: number | undefined;
+
+  for (const keyframe of keyframes) {
+    if (keyframe.time !== 0 && keyframe.time !== poses.at(-1)?.time) {
+      poses.push({
+        time: keyframe.time,
+        fps: 0,
+        head: keyframe.head,
+        leftHand: keyframe.leftHand,
+        rightHand: keyframe.rightHand,
+      });
+    }
+    if (keyframe.score !== previousScore) {
+      scores.push({ score: keyframe.score, time: keyframe.time });
+      previousScore = keyframe.score;
+    }
+    if (keyframe.combo !== previousCombo) {
+      combos.push({ combo: keyframe.combo, time: keyframe.time });
+      multipliers.push({ ...legacyMultiplier(Math.max(0, keyframe.combo)), time: keyframe.time });
+      previousCombo = keyframe.combo;
+    }
+  }
+
+  return {
+    metadata: {
+      version: 'ScoreSaberLegacy',
+      levelId: '',
+      difficulty: -1,
+      characteristic: '',
+      environment: '',
+      modifiers: [],
+      noteSpawnOffset: 0,
+      leftHanded: false,
+      initialHeight: poses[0]?.head.position.y ?? 0,
+      roomRotation: 0,
+      roomCenter: { x: 0, y: 0, z: 0 },
+      failTime: 0,
+      hasPlaySettings: false,
+    },
+    poses,
+    heights: [],
+    notes: [],
+    scores,
+    combos,
+    multipliers,
+    energies: [],
+    pauses: [],
+    walls: [],
+    legacyScoreSaber: {
+      frames: keyframes.map(({ time, score, combo }) => ({ time, score, combo })),
+      converted: false,
+    },
+  };
+}
+
+export function applyLegacyScoreSaberMetadata(
+  replay: Replay,
+  metadata: { hash: string; difficulty: number; characteristic: string },
+) {
+  if (replay.legacyScoreSaber === undefined) return;
+  replay.metadata.levelId = `custom_level_${metadata.hash}`;
+  replay.metadata.difficulty = metadata.difficulty;
+  replay.metadata.characteristic = metadata.characteristic;
+}
 
 class BinaryReader {
   private readonly view: DataView;
@@ -126,24 +315,6 @@ class BinaryReader {
   }
 }
 
-export function hasScoreSaberReplayHeader(data: Uint8Array) {
-  return (
-    data.byteLength >= SCORESABER_REPLAY_HEADER.byteLength &&
-    SCORESABER_REPLAY_HEADER.every((byte, index) => data[index] === byte)
-  );
-}
-
-export function hasLegacyScoreSaberReplayHeader(data: Uint8Array) {
-  return (
-    data.byteLength >= SCORESABER_LEGACY_REPLAY_HEADER.byteLength &&
-    SCORESABER_LEGACY_REPLAY_HEADER.every((byte, index) => data[index] === byte)
-  );
-}
-
-export function isScoreSaberReplay(data: Uint8Array) {
-  return hasScoreSaberReplayHeader(data) || hasLegacyScoreSaberReplayHeader(data);
-}
-
 function outputSize(stream: Uint8Array) {
   if (stream.byteLength < 13) throw new Error('truncated ScoreSaber replay LZMA stream');
   const view = new DataView(stream.buffer, stream.byteOffset, stream.byteLength);
@@ -152,33 +323,21 @@ function outputSize(stream: Uint8Array) {
   return Number(size);
 }
 
-const lzmaWorkerUrl = URL.createObjectURL(
-  new Blob([`var exports = {};\n${lzmaWorkerSource}`], { type: 'text/javascript' }),
-);
-const lzma = LZMA(lzmaWorkerUrl);
-
-type DecompressedReplay = { type: 'binary'; value: number[] } | { type: 'text' };
-
 async function decompressReplay(stream: Uint8Array) {
   const expectedSize = outputSize(stream);
-  let result: DecompressedReplay;
+  const worker = globalThis.Worker === undefined ? undefined : createWorkerLZMA();
+  let result;
   try {
-    result = await new Promise<DecompressedReplay>((resolve, reject) => {
-      lzma.decompress(stream, (value, error) => {
-        if (error !== undefined && error !== null) reject(error);
-        else if (value === null) reject(new Error('empty ScoreSaber replay payload'));
-        else if (Array.isArray(value)) resolve({ type: 'binary', value });
-        else resolve({ type: 'text' });
-      });
-    });
+    result = await (worker?.decompress(stream) ?? decompressAsync(stream));
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`invalid ScoreSaber replay LZMA stream: ${detail}`, { cause: error });
+  } finally {
+    worker?.terminate();
   }
-  if (result.type === 'text') throw new Error('invalid ScoreSaber replay binary payload');
-  const bytes = Uint8Array.from(result.value, (value) => value & 0xff);
-  if (bytes.byteLength !== expectedSize) throw new Error('truncated ScoreSaber replay LZMA payload');
-  return bytes;
+  if (!(result instanceof Uint8Array)) throw new Error('invalid ScoreSaber replay binary payload');
+  if (result.byteLength !== expectedSize) throw new Error('truncated ScoreSaber replay LZMA payload');
+  return result;
 }
 
 function vector3(reader: BinaryReader): ReplayVector3 {
@@ -400,43 +559,15 @@ function readPlaySettings(replay: Replay, reader: BinaryReader) {
   metadata.arcVisibility = reader.int32();
 }
 
-function readExtensions(replay: Replay, reader: BinaryReader, offset: number, byteLength: number) {
-  if (offset <= 0 || offset >= byteLength) return;
-  reader.seek(offset);
-  if (reader.int32() !== extensionMagic || reader.int32() !== 1) return;
-  const entryCount = reader.count('extension', 12);
-  for (let index = 0; index < entryCount; index++) {
-    const id = reader.string();
-    const version = reader.int32();
-    const length = reader.int32();
-    if (length < 0 || reader.offset + length > byteLength)
-      throw new Error('ScoreSaber replay extension is out of bounds');
-    const payloadOffset = reader.offset;
-    const nextOffset = reader.offset + length;
-    reader.seek(payloadOffset, nextOffset);
-    if (version === 1 && id === 'scoresaber.play-settings') readPlaySettings(replay, reader);
-    else if (version === 1 && id === 'scoresaber.pause-events') replay.pauses = list(reader, 'pause', 28, pause);
-    else if (version === 1 && id === 'scoresaber.wall-events') replay.walls = list(reader, 'wall', 36, wall);
-    else if (version === 1 && id === 'scoresaber.controller-offsets') {
-      replay.metadata.controllerOffsets = {
-        shared: controllerOffset(reader),
-        left: controllerOffset(reader),
-        right: controllerOffset(reader),
-      };
-    } else if (version === 1 && id === 'scoresaber.hsv-config') replay.hsvConfig = reader.raw(length);
-    reader.seek(nextOffset, byteLength);
-  }
-}
-
-export function applyScoreSaberReplayExtension(
+function applyExtensionPayload(
   replay: Replay,
   id: string,
   version: number,
-  payload: Uint8Array,
-  append = false,
+  reader: BinaryReader,
+  length: number,
+  append: boolean,
 ) {
-  if (version !== 1 || payload.byteLength === 0) return;
-  const reader = new BinaryReader(payload);
+  if (version !== 1) return;
   switch (id) {
     case 'scoresaber.play-settings':
       readPlaySettings(replay, reader);
@@ -461,7 +592,26 @@ export function applyScoreSaberReplayExtension(
       };
       break;
     case 'scoresaber.hsv-config':
-      replay.hsvConfig = reader.raw(payload.byteLength);
+      replay.hsvConfig = reader.raw(length);
+  }
+}
+
+function readExtensions(replay: Replay, reader: BinaryReader, offset: number, byteLength: number) {
+  if (offset <= 0 || offset >= byteLength) return;
+  reader.seek(offset);
+  if (reader.int32() !== extensionMagic || reader.int32() !== 1) return;
+  const entryCount = reader.count('extension', 12);
+  for (let index = 0; index < entryCount; index++) {
+    const id = reader.string();
+    const version = reader.int32();
+    const length = reader.int32();
+    if (length < 0 || reader.offset + length > byteLength) {
+      throw new Error('ScoreSaber replay extension is out of bounds');
+    }
+    const nextOffset = reader.offset + length;
+    reader.seek(reader.offset, nextOffset);
+    applyExtensionPayload(replay, id, version, reader, length, false);
+    reader.seek(nextOffset, byteLength);
   }
 }
 
@@ -603,162 +753,4 @@ function legacyMultiplier(combo: number) {
   if (combo < 6) return { multiplier: 2, nextMultiplierProgress: (combo - 2) / 4 };
   if (combo < 14) return { multiplier: 4, nextMultiplierProgress: (combo - 6) / 8 };
   return { multiplier: 8, nextMultiplierProgress: 0 };
-}
-
-export function parseLegacyScoreSaberPayload(bytes: Uint8Array): Replay {
-  const keyframes = parseLegacyKeyframes(bytes);
-  const poses: ReplayPose[] = [];
-  const scores: ReplayScoreEvent[] = [];
-  const combos: ReplayComboEvent[] = [];
-  const multipliers: ReplayMultiplierEvent[] = [];
-  let previousScore: number | undefined;
-  let previousCombo: number | undefined;
-
-  for (const keyframe of keyframes) {
-    if (keyframe.time !== 0 && keyframe.time !== poses.at(-1)?.time) {
-      poses.push({
-        time: keyframe.time,
-        fps: 0,
-        head: keyframe.head,
-        leftHand: keyframe.leftHand,
-        rightHand: keyframe.rightHand,
-      });
-    }
-    if (keyframe.score !== previousScore) {
-      scores.push({ score: keyframe.score, time: keyframe.time });
-      previousScore = keyframe.score;
-    }
-    if (keyframe.combo !== previousCombo) {
-      combos.push({ combo: keyframe.combo, time: keyframe.time });
-      multipliers.push({ ...legacyMultiplier(Math.max(0, keyframe.combo)), time: keyframe.time });
-      previousCombo = keyframe.combo;
-    }
-  }
-
-  return {
-    metadata: {
-      version: 'ScoreSaberLegacy',
-      levelId: '',
-      difficulty: -1,
-      characteristic: '',
-      environment: '',
-      modifiers: [],
-      noteSpawnOffset: 0,
-      leftHanded: false,
-      initialHeight: poses[0]?.head.position.y ?? 0,
-      roomRotation: 0,
-      roomCenter: { x: 0, y: 0, z: 0 },
-      failTime: 0,
-      hasPlaySettings: false,
-    },
-    poses,
-    heights: [],
-    notes: [],
-    scores,
-    combos,
-    multipliers,
-    energies: [],
-    pauses: [],
-    walls: [],
-    legacyScoreSaber: {
-      frames: keyframes.map(({ time, score, combo }) => ({ time, score, combo })),
-      converted: false,
-    },
-  };
-}
-
-export function applyLegacyScoreSaberMetadata(
-  replay: Replay,
-  metadata: { hash: string; difficulty: number; characteristic: string },
-) {
-  if (replay.legacyScoreSaber === undefined) return;
-  replay.metadata.levelId = `custom_level_${metadata.hash}`;
-  replay.metadata.difficulty = metadata.difficulty;
-  replay.metadata.characteristic = metadata.characteristic;
-}
-
-export function parseScoreSaberPayload(bytes: Uint8Array): Replay {
-  const reader = new BinaryReader(bytes);
-  const pointers = Array.from({ length: 9 }, () => reader.int32());
-  const [
-    metadataPointer,
-    posePointer,
-    heightPointer,
-    notePointer,
-    scorePointer,
-    comboPointer,
-    multiplierPointer,
-    energyPointer,
-    extensionsPointer,
-  ] = pointers;
-  if (
-    metadataPointer === undefined ||
-    posePointer === undefined ||
-    heightPointer === undefined ||
-    notePointer === undefined ||
-    scorePointer === undefined ||
-    comboPointer === undefined ||
-    multiplierPointer === undefined ||
-    energyPointer === undefined ||
-    extensionsPointer === undefined
-  )
-    throw new Error('ScoreSaber replay pointer table is missing');
-
-  const requiredPointers = pointers.slice(0, 8);
-  if (
-    metadataPointer < 36 ||
-    requiredPointers.some(
-      (pointer, index) =>
-        pointer < 0 || pointer >= bytes.byteLength || (index > 0 && pointer < (requiredPointers[index - 1] ?? 0)),
-    ) ||
-    (extensionsPointer !== 0 && (extensionsPointer < energyPointer || extensionsPointer >= bytes.byteLength))
-  )
-    throw new Error('ScoreSaber replay pointer is out of bounds');
-  const energyEnd = extensionsPointer === 0 ? bytes.byteLength : extensionsPointer;
-
-  reader.seek(metadataPointer, posePointer);
-  const replayMetadata = metadata(reader);
-  if (compareVersion(replayMetadata.version, '3.1.0') > 0) {
-    throw new Error(`unsupported ScoreSaber replay version ${replayMetadata.version}`);
-  }
-  const version3 = replayMetadata.version !== '2.0.0';
-
-  reader.seek(posePointer, heightPointer);
-  const poses = list(reader, 'pose', 92, pose);
-  reader.seek(heightPointer, notePointer);
-  const heights = list(reader, 'height', 8, height);
-  reader.seek(notePointer, scorePointer);
-  const quest = replayMetadata.platform === 'Quest';
-  const notes = list(reader, 'note', version3 ? 177 : 101, (source) => note(source, version3, quest));
-  reader.seek(scorePointer, comboPointer);
-  const scores = list(reader, 'score', version3 ? 12 : 8, (source) => score(source, version3));
-  reader.seek(comboPointer, multiplierPointer);
-  const combos = list(reader, 'combo', 8, combo);
-  reader.seek(multiplierPointer, energyPointer);
-  const multipliers = list(reader, 'multiplier', 12, multiplier);
-  reader.seek(energyPointer, energyEnd);
-  const energies = list(reader, 'energy', 8, energy);
-
-  const replay: Replay = {
-    metadata: replayMetadata,
-    poses,
-    heights,
-    notes,
-    scores,
-    combos,
-    multipliers,
-    energies,
-    pauses: [],
-    walls: [],
-  };
-  readExtensions(replay, reader, extensionsPointer, bytes.byteLength);
-  return replay;
-}
-
-export async function parseScoreSaberReplay(data: Uint8Array) {
-  if (hasScoreSaberReplayHeader(data)) {
-    return parseScoreSaberPayload(await decompressReplay(data.subarray(SCORESABER_REPLAY_HEADER.byteLength)));
-  }
-  if (hasLegacyScoreSaberReplayHeader(data)) return parseLegacyScoreSaberPayload(await decompressReplay(data));
-  throw new Error('unsupported ScoreSaber replay file');
 }
