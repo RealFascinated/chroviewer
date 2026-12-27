@@ -42,8 +42,7 @@ export function SourcePicker({
   const [source, setSource] = useState<ViewerSource>(initialSource);
   const scoreSaber = source === 'scoresaber';
   const beatLeader = source === 'beatleader';
-  const ssr = source === 'ssr';
-  const isScore = scoreSaber || beatLeader || ssr;
+  const isScore = scoreSaber || beatLeader;
   const link = source === 'link';
   const trimmedInput = input.trim();
   const validInput =
@@ -55,7 +54,7 @@ export function SourcePicker({
 
   return (
     <Card
-      className="fixed top-1/2 left-1/2 z-20 w-[min(42rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-hidden"
+      className="absolute top-1/2 left-1/2 z-20 w-[min(34rem,calc(100%-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-hidden"
       variant="frosted"
       size="lg"
       role="group"
@@ -73,15 +72,8 @@ export function SourcePicker({
         value={[source]}
         aria-label={t('sourceType')}
         onValueChange={([value]) => {
-          if (
-            value === 'beatsaver' ||
-            value === 'link' ||
-            value === 'scoresaber' ||
-            value === 'beatleader' ||
-            value === 'ssr'
-          ) {
+          if (value === 'beatsaver' || value === 'link' || value === 'scoresaber' || value === 'beatleader')
             setSource(value);
-          }
         }}
       >
         {isViewerSourceEnabled('beatsaver') && (
@@ -115,17 +107,6 @@ export function SourcePicker({
               aria-hidden="true"
             />
             <span className="hidden sm:inline">{t('beatleader')}</span>
-          </ToggleGroupItem>
-        )}
-        {isViewerSourceEnabled('ssr') && (
-          <ToggleGroupItem value="ssr" aria-label={t('ssr')}>
-            <img
-              className="size-4 sm:size-5"
-              src={`${import.meta.env.BASE_URL}scoresaber.svg`}
-              alt=""
-              aria-hidden="true"
-            />
-            <span className="hidden sm:inline">{t('ssr')}</span>
           </ToggleGroupItem>
         )}
         <ToggleGroupItem value="link" aria-label={t('link')}>

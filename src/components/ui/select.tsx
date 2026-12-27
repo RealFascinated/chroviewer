@@ -4,15 +4,15 @@ import { Check, ChevronDown } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
 
-const accentVariants = cva('relative pl-5 before:absolute before:left-2 before:h-4 before:w-0.5', {
+const accentVariants = cva('', {
   variants: {
     accent: {
-      neutral: 'before:bg-border',
-      easy: 'before:bg-difficulty-easy',
-      normal: 'before:bg-difficulty-normal',
-      hard: 'before:bg-difficulty-hard',
-      expert: 'before:bg-difficulty-expert',
-      'expert-plus': 'before:bg-difficulty-expert-plus',
+      neutral: '[--difficulty:var(--muted-foreground)]',
+      easy: '[--difficulty:var(--difficulty-easy)]',
+      normal: '[--difficulty:var(--difficulty-normal)]',
+      hard: '[--difficulty:var(--difficulty-hard)]',
+      expert: '[--difficulty:var(--difficulty-expert)]',
+      'expert-plus': '[--difficulty:var(--difficulty-expert-plus)]',
     },
   },
 });
@@ -36,6 +36,8 @@ const selectTriggerVariants = cva(
       size: {
         default: 'h-9 text-sm',
         sm: 'h-8 bg-background/70 text-xs',
+        difficulty:
+          'h-5 w-auto max-w-56 gap-1 rounded-sm border-transparent bg-difficulty-fill/40 px-1.5 text-2xs font-semibold text-difficulty-text hover:bg-difficulty-fill/65 data-popup-open:bg-difficulty-fill/65 disabled:opacity-100 disabled:[&_[data-slot=select-icon]]:hidden [&_svg:not([class*=size-])]:size-3',
       },
     },
     defaultVariants: { size: 'default' },
@@ -56,7 +58,7 @@ function SelectTrigger({
       {...props}
     >
       {children}
-      <SelectPrimitive.Icon className="flex items-center">
+      <SelectPrimitive.Icon data-slot="select-icon" className="flex items-center">
         <ChevronDown className="opacity-60" />
       </SelectPrimitive.Icon>
     </SelectPrimitive.Trigger>
@@ -105,8 +107,9 @@ function SelectItem({
   className,
   children,
   accent,
+  hint = '',
   ...props
-}: SelectPrimitive.Item.Props & AccentProps & { className?: string }) {
+}: SelectPrimitive.Item.Props & AccentProps & { className?: string; hint?: string }) {
   return (
     <SelectPrimitive.Item
       data-slot="select-item"
@@ -117,10 +120,12 @@ function SelectItem({
       )}
       {...props}
     >
+      {accent && <span className="bg-difficulty-fill mr-2.5 size-3 shrink-0 rounded-xs" aria-hidden="true" />}
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+      {hint !== '' && <span className="text-muted-foreground ml-auto pl-6 text-xs">{hint}</span>}
       <span className="absolute right-2 flex size-4 items-center justify-center">
         <SelectPrimitive.ItemIndicator>
-          <Check />
+          <Check className="size-4" />
         </SelectPrimitive.ItemIndicator>
       </span>
     </SelectPrimitive.Item>

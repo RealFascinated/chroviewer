@@ -1,10 +1,12 @@
 import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 
+import { useNavigate } from '@tanstack/react-router';
 import { Result } from 'better-result';
 
 import type { Replay } from '../../core/replay/types';
 import type { ViewerSettings } from '../../core/viewer-settings';
 import { fetchBeatSaverHash, fetchBeatSaverMap } from '../../sources/beatsaver/provider';
+import { requestPlayedSaber } from '../../sources/scoresaber/replay-saber';
 import type { DownloadProgress, MapLookup } from '../../sources/source-types';
 import { LiveMapCache } from '../live/live-map-cache';
 import { useViewerFileSource } from './use-viewer-file-source';
@@ -18,6 +20,7 @@ interface UseViewerSourcesOptions {
 }
 
 export function useViewerSources({ setError, setSettings, onClearViewer, onMapLoaded }: UseViewerSourcesOptions) {
+  const navigate = useNavigate({ from: '/' });
   const [sourceChoices, setSourceChoices] = useState<MapLookup[]>([]);
   const [liveDownloadProgress, setLiveDownloadProgress] = useState<DownloadProgress>(null);
   const liveMapCache = useRef(new LiveMapCache());
@@ -39,8 +42,6 @@ export function useViewerSources({ setError, setSettings, onClearViewer, onMapLo
     setError,
     setSettings,
     setSourceChoices,
-    shareScoreIdBL: files.shareScoreIdBL,
-    shareScoreId: files.shareScoreId,
   });
 
   async function loadWatchPartyMap(
@@ -75,17 +76,20 @@ export function useViewerSources({ setError, setSettings, onClearViewer, onMapLo
       return liveMapCache.current.has(hash);
     },
     loadFiles(selectedFiles: File[]) {
+      void navigate({ to: '/', search: {}, replace: true });
       return files.loadFiles(selectedFiles, remote.resolveReplayMap);
     },
     loadLookup: remote.loadLookup,
-    async loadLiveReplay(hash: string, replay: Replay) {
+    async loadLiveReplay(hash: string, replay: Replay, playerId: string) {
       const requestId = files.beginSourceRequest();
       files.pendingSharedViewRef.current = {};
       setLiveDownloadProgress(null);
+      const playedSaber = replay.customSaber === undefined ? null : requestPlayedSaber(playerId, replay.customSaber);
       const cached = liveMapCache.current.get(hash);
       if (cached !== undefined) {
         const loaded = await files.loadSourceFiles(requestId, cached.files, replay, {
           identity: { key: cached.key, hash: cached.hash },
+          saber: await playedSaber,
         });
         return loaded.isErr() ? Result.err(loaded.error) : Result.ok(undefined);
       }
@@ -98,6 +102,7 @@ export function useViewerSources({ setError, setSettings, onClearViewer, onMapLo
       if (source.isErr()) return Result.err(source.error);
       const loaded = await files.loadSourceFiles(requestId, source.value.files, replay, {
         identity: { key: source.value.key, hash: source.value.hash },
+        saber: await playedSaber,
       });
       if (loaded.isErr()) return Result.err(loaded.error);
       if (files.isSourceRequestCurrent(requestId)) liveMapCache.current.set(source.value);
@@ -115,6 +120,7 @@ export function useViewerSources({ setError, setSettings, onClearViewer, onMapLo
     mapMeta: files.mapMeta,
     pendingSharedViewRef: files.pendingSharedViewRef,
     replayPlayer: files.replayPlayer,
+    replaySaber: files.replaySaber,
     replayRef: files.replayRef,
     rows: files.rows,
     scoreSaberLeaderboards: remote.scoreSaberLeaderboards,

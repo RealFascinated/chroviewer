@@ -59,7 +59,7 @@ export function createNoteMaterial(fog: FogUniforms, color: Rgb, reflection: Tex
       }),
       _ReflectionMap: { value: reflection },
       _Color: { value: linearColor(color) },
-      _SurfaceGain: { value: 0.92 },
+      _SurfaceGain: { value: 1 },
       _EdgeStrength: { value: 2 },
       _EdgeBias: { value: -0.1 },
       _EdgeDistanceStart: { value: 5 },
@@ -278,7 +278,6 @@ export function createObstacleDisplacementMaterial(
   displacementTexture: Texture,
 ) {
   return new ShaderMaterial({
-    defines: { INSTANCED_COLOR: '' },
     vertexShader: OBSTACLE_DISPLACEMENT_VERT,
     fragmentShader: OBSTACLE_DISPLACEMENT_FRAG,
     uniforms: {

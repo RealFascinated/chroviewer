@@ -8,7 +8,6 @@ import {
   ShaderMaterial,
   TextureLoader,
   Vector3,
-  Vector4,
   type BufferGeometry,
   type Camera,
   type Group,
@@ -21,7 +20,7 @@ import { secondsToSongBpmTime, songBpmTimeToSeconds } from '../../core/beatmap/b
 import { BOMB_COLOR, type ColorScheme, type Rgb } from '../../core/colors';
 import type { NoodleBeatmapData, NoodleObjectData } from '../../core/noodle-data';
 import { noodleTrackControlsTime, sampleNoodlePlayerTrack, type NoodleTransform } from '../../core/noodle-runtime';
-import { NOTE_Y_OFFSET, Y_OFFSET, Z_OFFSET } from '../../core/placement/grid';
+import { LANE_SIZE, NOTE_Y_OFFSET, Y_OFFSET, Z_OFFSET } from '../../core/placement/grid';
 import {
   aheadDistance,
   currentHalfJumpDurationInBeats,
@@ -46,6 +45,7 @@ import type {
 } from '../../core/placement/map-render-data';
 import type { ReplayPose } from '../../core/replay/types';
 import type { SpawnState } from '../../core/spawn/variable-njs';
+import type { WallVisibility } from '../../core/viewer-settings';
 import type { FogUniforms } from '../bloomfog/pipeline';
 import {
   createArcMaterial,
@@ -66,7 +66,7 @@ import {
 import { linearColor, shaderColorUniform, shaderNumberUniform, shaderUniformValue } from '../materials/shared';
 import { AFTER_SCREEN_DISPLACEMENT_LAYER, SCREEN_DISPLACEMENT_LAYER } from '../mirror/planar-mirror';
 import { NoteLookRotation } from '../note-look-rotation';
-import { createNoteReflection } from '../note-reflection';
+import { NoteReflection } from '../note-reflection';
 import {
   arcCrossedStripGeometry,
   arrowGeometry,
@@ -78,7 +78,9 @@ import {
   wallCoreGeometry,
   wallFrameGeometry,
 } from '../object-geometry';
+import type { NoteReflectionQuality } from '../quality';
 import type { ReplayView } from '../replay/replay-view';
+import { fillScreenRegion, includeBoxInScreenRegion, resetScreenRegion } from '../screen-region';
 import { wallTransform } from '../wall-transform';
 import { ActiveWindowIndex } from './active-window-index';
 import { InstancedGroup } from './instanced-group';
@@ -118,6 +120,9 @@ const yAxis = new Vector3(0, 1, 0);
 const mapPlayerCenter = new Vector3(0, 1.7, 0);
 const degToRad = Math.PI / 180;
 const previewRotationFps = 90;
+const laneHalfWidth = LANE_SIZE * 2;
+const laneHeight = LANE_SIZE * 5;
+const laneTolerance = 0.01;
 const white: Rgb = [1, 1, 1];
 const unitScale: Rgb = [1, 1, 1];
 
@@ -139,7 +144,7 @@ function createWindowIndex(
 export class MapObjectRenderer {
   private readonly hitLine = new Mesh(new PlaneGeometry(2.5, 0.025), createHitLineMaterial());
   private readonly hitboxes = new NoteHitboxes();
-  private readonly noteReflection = createNoteReflection();
+  readonly noteReflection: NoteReflection;
   private readonly sliderMistNoise = new TextureLoader().load(
     `${import.meta.env.BASE_URL}textures/slider-mist-noise.png`,
   );
@@ -158,6 +163,7 @@ export class MapObjectRenderer {
   private readonly quaternion = new Quaternion();
   private readonly noteLookRotation = new NoteLookRotation();
   private readonly scale = new Vector3();
+  private readonly noteScale = new Vector3(1, 1, 1);
   private readonly pose = {
     matrix: this.matrix,
     position: this.position,
@@ -169,7 +175,6 @@ export class MapObjectRenderer {
   private readonly wallEdgeScale: [number, number, number] = [1, 1, 1];
   private readonly displacementViewProjection = new Matrix4();
   private readonly displacementClip = new Matrix4();
-  private readonly displacementCorner = new Vector4();
   private readonly displacementRegion = { minX: 0, minY: 0, maxX: 1, maxY: 1 };
   private readonly noteLookStates = new Map<NoteInstance, NoteLookState>();
 
@@ -195,6 +200,7 @@ export class MapObjectRenderer {
   private previewHitLine = false;
   private previewNotesLookAtPlayer = false;
   private showHitboxes = false;
+  private wallVisibility: WallVisibility = 'all';
   private instanceGroups: InstancedGroup[] = [];
   private arcEntries: ArcEntry[] = [];
   private noteReplayWindows: ActiveWindowIndex | null = null;
@@ -212,7 +218,9 @@ export class MapObjectRenderer {
     private readonly fog: FogUniforms,
     private readonly screenDisplacementTexture: { value: Texture },
     private readonly camera: Camera,
+    noteReflectionQuality: NoteReflectionQuality,
   ) {
+    this.noteReflection = new NoteReflection(noteReflectionQuality);
     this.sliderMistNoise.wrapS = RepeatWrapping;
     this.sliderMistNoise.wrapT = RepeatWrapping;
     this.obstacleDisplacementNoise.wrapS = RepeatWrapping;
@@ -229,8 +237,8 @@ export class MapObjectRenderer {
     this.colors = colors;
     const arcColors: Rgb[] = [colors.leftNote, colors.rightNote];
     const noteMaterials = [
-      createNoteMaterial(this.fog, colors.leftNote, this.noteReflection),
-      createNoteMaterial(this.fog, colors.rightNote, this.noteReflection),
+      createNoteMaterial(this.fog, colors.leftNote, this.noteReflection.texture),
+      createNoteMaterial(this.fog, colors.rightNote, this.noteReflection.texture),
     ];
     const directionalMaterials = [createDirectionalMaterial(this.fog), createDirectionalMaterial(this.fog)];
     const usesDecorativeArrows = data.notes.some((note) => note.noodle !== undefined && !note.interactable);
@@ -242,7 +250,7 @@ export class MapObjectRenderer {
       ? [createDecorativeArrowGlowMaterial(this.fog), createDecorativeArrowGlowMaterial(this.fog)]
       : [];
     const circleGlowMaterials = [createCircleGlowMaterial(this.fog), createCircleGlowMaterial(this.fog)];
-    const bombMaterial = createBombMaterial(this.fog, this.noteReflection);
+    const bombMaterial = createBombMaterial(this.fog, this.noteReflection.texture);
     const wallCoreLowMaterial = createObstacleMaterial(this.fog, colors.obstacle);
     const wallCoreHighMaterial = createObstacleDisplacementMaterial(
       this.fog,
@@ -405,6 +413,18 @@ export class MapObjectRenderer {
     this.invalidate();
   }
 
+  setNoteScale(scale: number) {
+    if (scale === this.noteScale.x) return;
+    this.noteScale.setScalar(scale);
+    this.invalidate();
+  }
+
+  setWallVisibility(visibility: WallVisibility) {
+    if (visibility === this.wallVisibility) return;
+    this.wallVisibility = visibility;
+    this.invalidate();
+  }
+
   setPreviewHitLine(enabled: boolean) {
     if (enabled === this.previewHitLine) return;
     this.previewHitLine = enabled;
@@ -421,8 +441,7 @@ export class MapObjectRenderer {
     const material = this.wallCoreHighMaterial;
     if (walls === null || material === null || walls.mesh.material !== material || walls.mesh.count === 0) return null;
     const region = this.displacementRegion;
-    region.minX = region.minY = Number.POSITIVE_INFINITY;
-    region.maxX = region.maxY = Number.NEGATIVE_INFINITY;
+    resetScreenRegion(region);
     const strength = shaderNumberUniform(material, '_WallDisplacementStrength') ?? 0;
     const tintToWhite = shaderNumberUniform(material, '_WallTintToWhite') ?? 0;
     const alphas = walls.mesh.geometry.getAttribute('instanceColorAlpha');
@@ -434,45 +453,16 @@ export class MapObjectRenderer {
       camera.projectionMatrix,
       camera.matrixWorldInverse,
     );
-    const corner = this.displacementCorner;
     for (let index = 0; index < walls.mesh.count; index++) {
       const clip = walls.mesh.getMatrixAt(index, this.displacementClip);
       clip.premultiply(walls.mesh.matrixWorld).premultiply(viewProjection);
-      let minW = Number.POSITIVE_INFINITY;
-      let minX = Number.POSITIVE_INFINITY;
-      let minY = Number.POSITIVE_INFINITY;
-      let maxX = Number.NEGATIVE_INFINITY;
-      let maxY = Number.NEGATIVE_INFINITY;
-      for (let cornerIndex = 0; cornerIndex < 8; cornerIndex++) {
-        corner
-          .set(
-            cornerIndex & 1 ? bounds.max.x : bounds.min.x,
-            cornerIndex & 2 ? bounds.max.y : bounds.min.y,
-            cornerIndex & 4 ? bounds.max.z : bounds.min.z,
-            1,
-          )
-          .applyMatrix4(clip);
-        if (!(corner.w > 0)) return this.fullDisplacementRegion();
-        minW = Math.min(minW, corner.w);
-        minX = Math.min(minX, corner.x / corner.w);
-        minY = Math.min(minY, corner.y / corner.w);
-        maxX = Math.max(maxX, corner.x / corner.w);
-        maxY = Math.max(maxY, corner.y / corner.w);
-      }
       const alpha = alphas.getX(index);
-      const reach = (0.5 * strength * Math.abs(alpha + (1 - alpha) * tintToWhite)) / minW;
-      region.minX = Math.min(region.minX, minX * 0.5 + 0.5 - reach);
-      region.minY = Math.min(region.minY, minY * 0.5 + 0.5 - reach);
-      region.maxX = Math.max(region.maxX, maxX * 0.5 + 0.5 + reach);
-      region.maxY = Math.max(region.maxY, maxY * 0.5 + 0.5 + reach);
+      const reach = 0.5 * strength * Math.abs(alpha + (1 - alpha) * tintToWhite);
+      if (!includeBoxInScreenRegion(region, bounds, clip, reach)) {
+        fillScreenRegion(region);
+        return region;
+      }
     }
-    return region;
-  }
-
-  private fullDisplacementRegion() {
-    const region = this.displacementRegion;
-    region.minX = region.minY = 0;
-    region.maxX = region.maxY = 1;
     return region;
   }
 
@@ -580,8 +570,9 @@ export class MapObjectRenderer {
           noodle.color,
           note.customColor ?? (note.colorIndex === 1 ? colors.rightNote : colors.leftNote),
         );
-        if (bodyDissolve > 0) this.noteBodies[colorIndex]?.push(this.matrix, color, bodyDissolve, index + 1);
         if (this.showHitboxes && interactable) this.hitboxes.pushNote(this.matrix, note.dot);
+        this.matrix.scale(this.noteScale);
+        if (bodyDissolve > 0) this.noteBodies[colorIndex]?.push(this.matrix, color, bodyDissolve, index + 1);
         const faceVisible =
           noodle.dissolveArrow !== undefined || movementBeat < currentSpawnBeat(note, movementState) + duration * 0.75;
         if (arrowDissolve > 0 && faceVisible) {
@@ -697,13 +688,14 @@ export class MapObjectRenderer {
           noodle.color,
           link.customColor ?? (link.colorIndex === 1 ? colors.rightNote : colors.leftNote),
         );
-        this.links[colorIndex]?.push(this.matrix, color, noodle.dissolve ?? 1, index + 1);
         if (this.showHitboxes && interactable) {
           this.hitboxes.pushChainLink(
             this.matrix,
             currentUnitsPerBeat(link, movementState) * link.timeToPrevColorNoteBeats,
           );
         }
+        this.matrix.scale(this.noteScale);
+        this.links[colorIndex]?.push(this.matrix, color, noodle.dissolve ?? 1, index + 1);
       }
     }
   }
@@ -715,6 +707,7 @@ export class MapObjectRenderer {
     movementState: SpawnState,
     context?: PointSampleContext,
   ) {
+    if (this.wallVisibility === 'none') return;
     let wallCoreCount = 0;
     for (const index of this.wallWindows?.at(now) ?? []) {
       const wall = data.walls[index];
@@ -782,6 +775,7 @@ export class MapObjectRenderer {
       this.scale.fromArray(transform.outlineScale);
       this.wallGeometryMatrix.compose(this.wallOffset, this.quaternion, this.scale);
       this.matrix.copy(this.wallRootMatrix).multiply(this.wallGeometryMatrix);
+      if (this.wallVisibility === 'lanes' && !wallReachesLanes(wall, this.matrix)) continue;
       const color = noodle.color ?? wall.customColor ?? colors.obstacle;
       if (wall.legacySolidCore === true && noodle.color === undefined) {
         this.legacySolidWallCores?.push(this.matrix, color, noodle.dissolve ?? 1, index + 1);
@@ -1186,6 +1180,20 @@ export class MapObjectRenderer {
     this.wallOffset.set(0, (wall.height * reveal) / 2, -Math.abs(lengthUnits) / 2).applyQuaternion(this.quaternion);
     return target.fromArray(center).sub(this.wallOffset);
   }
+}
+
+function wallReachesLanes(wall: WallInstance, matrix: Matrix4) {
+  const box = matrix.elements;
+  const placed = wall.noodle !== undefined || wall.worldRotation !== undefined;
+  const x = placed ? box[12] : wall.x;
+  const y = placed ? box[13] : wall.y + wall.height / 2;
+  const halfWidth = placed ? (Math.abs(box[0]) + Math.abs(box[4]) + Math.abs(box[8])) / 2 : wall.width / 2;
+  const halfHeight = placed ? (Math.abs(box[1]) + Math.abs(box[5]) + Math.abs(box[9])) / 2 : wall.height / 2;
+  return (
+    Math.abs(x) - halfWidth < laneHalfWidth - laneTolerance &&
+    y + halfHeight > laneTolerance &&
+    y - halfHeight < laneHeight - laneTolerance
+  );
 }
 
 function findPoseIndex(frames: readonly ReplayPose[], time: number, strict: boolean) {

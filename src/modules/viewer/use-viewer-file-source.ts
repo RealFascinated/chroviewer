@@ -4,10 +4,12 @@ import { Result } from 'better-result';
 import { useTranslations } from 'use-intl';
 
 import { BeatmapParser } from '../../core/beatmap/worker/client';
+import type { SongAudio } from '../../core/clock/song-clock';
 import { isBeatLeaderReplay } from '../../core/replay/parse-beatleader';
 import { applyLegacyScoreSaberMetadata, isScoreSaberReplay } from '../../core/replay/parse-scoresaber';
 import { replayMapHash, type Replay } from '../../core/replay/types';
 import { extractMapArchive } from '../../sources/archive';
+import type { ReplaySaber } from '../../sources/scoresaber/replay-saber';
 import { isViewerSourceEnabled } from '../../sources/source-config';
 import { SourceError, sourceError } from '../../sources/source-error';
 import type {
@@ -21,14 +23,18 @@ import { sourceErrorMessage } from './source-error-message';
 import type { ViewerSearch } from './viewer-search';
 import type { DifficultyRow, MapIdentity, MapMeta, ViewerSourceLink } from './viewer-types';
 
-export type PendingSharedView = Pick<ViewerSearch, 'autoplay' | 'beat' | 'time' | 'speed' | 'loop'>;
+export type PendingSharedView = Pick<
+  ViewerSearch,
+  'autoplay' | 'beat' | 'time' | 'speed' | 'loop' | 'difficulty' | 'characteristic'
+>;
 
-export interface LoadedSourceContext {
+interface LoadedSourceContext {
   identity?: MapIdentity;
   scoreId?: string;
   scoreIdBL?: string;
   sourceLink?: ViewerSourceLink;
   player?: ScoreSaberReplayPlayer;
+  saber?: ReplaySaber | null;
 }
 
 interface UseViewerFileSourceOptions {
@@ -64,7 +70,7 @@ export function useViewerFileSource({
   const parserRef = useRef<BeatmapParser | null>(null);
   const coverUrlRef = useRef<string | null>(null);
   const replayRef = useRef<Replay | null>(null);
-  const audioDataRef = useRef<ArrayBuffer | null>(null);
+  const audioDataRef = useRef<SongAudio | null>(null);
   const pendingSharedViewRef = useRef<PendingSharedView | null>(null);
   const sourceGenerationRef = useRef(0);
   const [mapMeta, setMapMeta] = useState<MapMeta | null>(null);
@@ -76,6 +82,7 @@ export function useViewerFileSource({
   const [shareScoreIdBL, setShareScoreIdBL] = useState<string | null>(null);
   const [sourceLink, setSourceLink] = useState<ViewerSourceLink | null>(null);
   const [replayPlayer, setReplayPlayer] = useState<ScoreSaberReplayPlayer | null>(null);
+  const [replaySaber, setReplaySaber] = useState<ReplaySaber | null>(null);
 
   function clearCover() {
     if (coverUrlRef.current !== null) URL.revokeObjectURL(coverUrlRef.current);
@@ -160,22 +167,14 @@ export function useViewerFileSource({
       ? { id: replay.metadata.player.id, name: replay.metadata.player.name, avatar: '', country: '' }
       : null;
     setReplayPlayer(context.player ?? fallbackPlayer);
+    setReplaySaber(context.saber ?? null);
     setMapIdentity(null);
     onClearViewer();
     clearCover();
-    if (!files.some((file) => file.name.toLowerCase() === 'info.dat')) {
-      return Result.err(
-        new SourceError({
-          message: t('errors.missingInfo'),
-          source,
-          operation: 'find-map-info',
-        }),
-      );
-    }
     parserRef.current ??= new BeatmapParser();
     const parser = parserRef.current;
     const mapPackage = await Result.tryPromise({
-      try: () => parseMapPackage(files, parser, replay),
+      try: () => parseMapPackage(files, parser, replay, pendingSharedViewRef.current ?? undefined),
       catch: (cause) =>
         sourceError(cause, {
           message: cause instanceof Error ? cause.message : 'map files could not be parsed',
@@ -188,19 +187,20 @@ export function useViewerFileSource({
       clearMap();
       return Result.err(mapPackage.error);
     }
-    setMapMeta(mapPackage.value.mapMeta);
-    setSongBpm(mapPackage.value.songBpm);
-    if (mapPackage.value.cover !== null) {
-      const url = URL.createObjectURL(new Blob([mapPackage.value.cover.data], { type: mapPackage.value.cover.type }));
+    const { mapMeta, songBpm, cover, audioData, rows } = mapPackage.value;
+    setMapMeta(mapMeta);
+    setSongBpm(songBpm);
+    if (cover !== null) {
+      const url = URL.createObjectURL(new Blob([cover.data], { type: cover.type }));
       coverUrlRef.current = url;
       setCoverUrl(url);
     }
-    audioDataRef.current = mapPackage.value.audioData;
-    setRows(mapPackage.value.rows);
+    audioDataRef.current = audioData;
+    setRows(rows);
     onSourceLoaded();
     onMapLoaded();
     setMapIdentity(context.identity ?? null);
-    return Result.ok(mapPackage.value.rows);
+    return Result.ok(rows);
   }
 
   function clearSource() {
@@ -215,6 +215,7 @@ export function useViewerFileSource({
     setShareScoreIdBL(null);
     setSourceLink(null);
     setReplayPlayer(null);
+    setReplaySaber(null);
     onClearViewer();
   }
 
@@ -292,7 +293,7 @@ export function useViewerFileSource({
         identity = { key: source.key, hash: source.hash };
       }
       if (!isSourceRequestCurrent(requestId)) return Result.ok(undefined);
-      if (replay !== null) pendingSharedViewRef.current = {};
+      pendingSharedViewRef.current = {};
       yield* Result.await(loadSourceFiles(requestId, sourceFiles, replay, { identity }));
       return Result.ok(undefined);
     });
@@ -320,6 +321,7 @@ export function useViewerFileSource({
     parseReplay,
     pendingSharedViewRef,
     replayPlayer,
+    replaySaber,
     replayRef,
     rows,
     shareScoreId,

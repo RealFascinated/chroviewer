@@ -5,10 +5,7 @@ import { env } from '../../env';
 import { requestArrayBuffer, requestJson } from '../http';
 import { SourceError } from '../source-error';
 import type { DownloadProgressHandler, FetchRequest, ScoreSaberReplayPlayer, SourceResult } from '../source-types';
-
-function proxiedUrl(target: string) {
-  return `${env.VITE_BEATLEADER_PROXY_URL}/${target}`;
-}
+import { beatLeaderScoreUrl } from '../source-urls';
 
 interface ResolveOptions {
   onProgress?: DownloadProgressHandler;
@@ -99,7 +96,7 @@ export async function fetchBeatLeaderPlayer(
   playerId: string,
   options: ResolveOptions = {},
 ): Promise<SourceResult<ScoreSaberReplayPlayer>> {
-  const player = await requestJson(proxiedUrl(`${env.VITE_BEATLEADER_API_URL}/player/${playerId}`), playerSchema, {
+  const player = await requestJson(`${env.VITE_BEATLEADER_API_URL}/player/${playerId}`, playerSchema, {
     ...options,
     source: 'beatleader',
     label: `BeatLeader player ${playerId}`,
@@ -125,7 +122,7 @@ export async function fetchBeatLeaderReplayMetadata(scoreId: string, options: Re
       }),
     );
   }
-  const score = await requestJson(proxiedUrl(`${env.VITE_BEATLEADER_API_URL}/score/${scoreId}`), scoreSchema, {
+  const score = await requestJson(beatLeaderScoreUrl(scoreId), scoreSchema, {
     ...options,
     source: 'beatleader',
     label: `BeatLeader score ${scoreId}`,
@@ -135,7 +132,7 @@ export async function fetchBeatLeaderReplayMetadata(scoreId: string, options: Re
 }
 
 export function fetchBeatLeaderReplayFile(url: string, options: ResolveOptions = {}) {
-  return requestArrayBuffer(proxiedUrl(url), {
+  return requestArrayBuffer(url, {
     ...options,
     source: 'beatleader',
     label: 'BeatLeader replay',
@@ -144,16 +141,12 @@ export function fetchBeatLeaderReplayFile(url: string, options: ResolveOptions =
 }
 
 export function fetchBeatLeaderLeaderboards(hash: string, options: ResolveOptions = {}) {
-  return requestJson(
-    proxiedUrl(`${env.VITE_BEATLEADER_API_URL}/leaderboards/hash/${hash}`),
-    leaderboardsResponseSchema,
-    {
-      ...options,
-      source: 'beatleader',
-      label: `BeatLeader leaderboards for ${hash}`,
-      operation: 'load-leaderboards',
-    },
-  );
+  return requestJson(`${env.VITE_BEATLEADER_API_URL}/leaderboards/hash/${hash}`, leaderboardsResponseSchema, {
+    ...options,
+    source: 'beatleader',
+    label: `BeatLeader leaderboards for ${hash}`,
+    operation: 'load-leaderboards',
+  });
 }
 
 function replayMetadata(score: ScoreContract, requestedScoreId: string) {

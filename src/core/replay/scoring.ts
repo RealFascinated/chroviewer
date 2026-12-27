@@ -1,4 +1,4 @@
-import type { Replay, ReplayNoteEvent } from './types';
+import type { Replay, ReplayMultiplierEvent, ReplayNoteEvent } from './types';
 
 interface ScoreDefinition {
   center: number;
@@ -25,6 +25,7 @@ export interface ReplayScoreState {
   maxCombo: number;
   multiplier: number;
   multiplierProgress: number;
+  multiplierIncreasedAt: number;
   energy: number;
   misses: number;
   badCuts: number;
@@ -54,9 +55,12 @@ interface ReplayStateIndex {
   bombCuts: Uint32Array;
   maxCombos: Float64Array;
   misses: Uint32Array;
+  multiplierFills: Float64Array;
+  multiplierIncreases: Float64Array;
   scoringNotes: Uint32Array;
 }
 
+const multiplierFillRate = 4;
 const defaultDefinition: ScoreDefinition = {
   center: 15,
   beforeMin: 0,
@@ -148,15 +152,33 @@ export function replayCutScore(note: ReplayNoteEvent): CutScore | undefined {
 }
 
 export function firstComboBreakTime(replay: Replay) {
-  let time: number | null = null;
-  for (const note of replay.notes) {
-    if (note.eventType !== 2 && note.eventType !== 3 && note.eventType !== 4) continue;
-    if (time === null || note.time < time) time = note.time;
-  }
-  for (const wall of replay.walls) {
-    if (time === null || wall.time < time) time = wall.time;
-  }
-  return time;
+  return comboBreakTimes(replay)[0] ?? null;
+}
+
+export function replaySaberEvents(replay: Replay, saberType: 0 | 1) {
+  return {
+    slice: replay.notes
+      .filter((note) => note.eventType === 1 && note.saberType === saberType)
+      .map((note) => note.time)
+      .sort((left, right) => left - right),
+    comboBreak: comboBreakTimes(replay),
+    multiplierUp: replay.multipliers
+      .filter((event, index) => event.multiplier > (replay.multipliers[index - 1]?.multiplier ?? 1))
+      .map((event) => event.time),
+  };
+}
+
+function comboBreakTimes(replay: Replay) {
+  return [
+    ...replay.notes.filter((note) => note.eventType >= 2 && note.eventType <= 4).map((note) => note.time),
+    ...replay.walls.map((wall) => wall.time),
+  ].sort((left, right) => left - right);
+}
+
+function easedMultiplierFill(fill: number, event: ReplayMultiplierEvent | undefined, time: number) {
+  if (event === undefined) return fill;
+  const target = event.nextMultiplierProgress;
+  return target + (fill - target) * Math.exp(-multiplierFillRate * (time - event.time));
 }
 
 function buildReplayStateIndex(replay: Replay): ReplayStateIndex {
@@ -178,7 +200,16 @@ function buildReplayStateIndex(replay: Replay): ReplayStateIndex {
   for (let index = 0; index < replay.combos.length; index++) {
     maxCombos[index + 1] = Math.max(maxCombos[index] ?? 0, replay.combos[index]?.combo ?? 0);
   }
-  return { badCuts, bombCuts, maxCombos, misses, scoringNotes };
+
+  const multiplierFills = new Float64Array(replay.multipliers.length + 1);
+  const multiplierIncreases = new Float64Array(replay.multipliers.length + 1).fill(Number.NEGATIVE_INFINITY);
+  replay.multipliers.forEach((event, index) => {
+    const previous = replay.multipliers[index - 1];
+    const increased = event.multiplier > (previous?.multiplier ?? 1);
+    multiplierIncreases[index + 1] = increased ? event.time : (multiplierIncreases[index] ?? Number.NEGATIVE_INFINITY);
+    multiplierFills[index + 1] = increased ? 0 : easedMultiplierFill(multiplierFills[index] ?? 0, previous, event.time);
+  });
+  return { badCuts, bombCuts, maxCombos, misses, multiplierFills, multiplierIncreases, scoringNotes };
 }
 
 function replayStateAt(replay: Replay, stateIndex: ReplayStateIndex, time: number): ReplayScoreState {
@@ -201,7 +232,8 @@ function replayStateAt(replay: Replay, stateIndex: ReplayStateIndex, time: numbe
     combo,
     maxCombo: stateIndex.maxCombos[comboCount] ?? 0,
     multiplier: multiplierEvent?.multiplier ?? 1,
-    multiplierProgress: multiplierEvent?.nextMultiplierProgress ?? 0,
+    multiplierProgress: easedMultiplierFill(stateIndex.multiplierFills[multiplierCount] ?? 0, multiplierEvent, time),
+    multiplierIncreasedAt: stateIndex.multiplierIncreases[multiplierCount] ?? Number.NEGATIVE_INFINITY,
     energy: clamp(replay.energies[energyCount - 1]?.energy ?? 0.5, 0, 1),
     misses: stateIndex.misses[noteCount] ?? 0,
     badCuts: stateIndex.badCuts[noteCount] ?? 0,
@@ -214,7 +246,7 @@ function scoreDefinition(note: ReplayNoteEvent) {
   return definitions.get((note.noteId.scoringType ?? 1) + 2) ?? defaultDefinition;
 }
 
-function upperBound<T>(values: T[], time: number, selectTime: (value: T) => number) {
+export function upperBound<T>(values: T[], time: number, selectTime: (value: T) => number) {
   let low = 0;
   let high = values.length;
   while (low < high) {

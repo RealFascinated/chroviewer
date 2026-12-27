@@ -7,6 +7,7 @@ import {
   PerspectiveCamera,
   Scene,
   Vector3,
+  type Camera,
   type WebGLRenderer,
 } from 'three';
 
@@ -19,11 +20,16 @@ import { isForcedLightshowMode, type LightshowMode } from '../core/lighting/basi
 import { sampleNoodlePlayerTrack } from '../core/noodle-runtime';
 import { applyReplayHeightEvents, applyReplayNoteEvents, type MapRenderData } from '../core/placement/map-render-data';
 import type { HitScoreVisualizerConfig } from '../core/replay/hit-score-visualizer';
+import type { PPCurve } from '../core/replay/pp';
 import type { Replay, ReplayHeightEvent, ReplayNoteEvent, ReplayVector3 } from '../core/replay/types';
 import {
   DEFAULT_REPLAY_CAMERA_SETTINGS,
+  type CutParticleSettings,
   type ReplayCameraSettings,
   type ReplaySaberSettings,
+  orthoCameras,
+  type OrthoCamera,
+  type WallVisibility,
 } from '../core/viewer-settings';
 import { BloomfogPipeline } from './bloomfog/pipeline';
 import { fixedCameraPosition, GAMEPLAY_CAMERA_FAR, MAIN_MENU_CAMERA_DISTANCE } from './camera';
@@ -33,12 +39,14 @@ import {
   type EnvironmentLoadFailure,
 } from './environment/environment-error';
 import { loadEnvironment } from './environment/environment-loader';
+import { DUST_PARTICLES, FOG_PARTICLES } from './environment/environment-particle-systems';
 import type { LoadedEnvironment } from './environment/environment-runtime';
+import { visibleInHierarchy } from './environment/environment-scene-builder';
 import { EnvironmentLightRuntime } from './map/environment-light-runtime';
 import { MapObjectRenderer } from './map/map-object-renderer';
 import { NoodlePlayerTransform } from './map/noodle-player-transform';
 import { createMirrorMaterial, createSkyboxMaterial } from './materials/scene-materials';
-import { collectMirrorConsumers, hasVisibleMirrorConsumer } from './mirror/mirror-consumers';
+import { collectMirrorConsumers, visibleMirrorRegion } from './mirror/mirror-consumers';
 import {
   AFTER_SCREEN_DISPLACEMENT_LAYER,
   MAIN_ONLY_LAYER,
@@ -48,9 +56,10 @@ import {
 import { PostBloomPipeline } from './post-bloom/pipeline';
 import { DEFAULT_QUALITY } from './quality';
 import type { RenderView } from './renderer-lifecycle';
+import { CutParticles } from './replay/cut-particles';
 import { hudTextSyncing } from './replay/hud/primitives';
 import { ReplayOrthographicOverlay } from './replay/orthographic-overlay';
-import { ReplayView } from './replay/replay-view';
+import { ReplayView, type ShownCustomSaber } from './replay/replay-view';
 
 function fullscreenTriangle() {
   const geometry = new BufferGeometry();
@@ -62,8 +71,11 @@ function rgba([red, green, blue]: Rgb) {
   return [red, green, blue, 1];
 }
 
+const fullScreenRegion = { minX: 0, minY: 0, maxX: 1, maxY: 1 };
+
 export class MapView implements RenderView {
   private readonly scene = new Scene();
+  private instanceCamera: Camera | null = null;
   private readonly camera = new PerspectiveCamera(
     DEFAULT_REPLAY_CAMERA_SETTINGS.replayCameraFov,
     1,
@@ -87,6 +99,7 @@ export class MapView implements RenderView {
   private readonly replayView: ReplayView;
   private readonly replayOrthographicOverlay = new ReplayOrthographicOverlay();
   private readonly mapObjects: MapObjectRenderer;
+  private readonly cutParticles = new CutParticles();
   private readonly environmentLights = new EnvironmentLightRuntime();
   private environment: LoadedEnvironment | null = null;
   private environmentMirrorConsumers: Mesh[] = [];
@@ -101,8 +114,10 @@ export class MapView implements RenderView {
   private colors: ColorScheme = DEFAULT_COLORS;
   private songDuration = 0;
   private menuLightshowSeed: number | null = null;
-  private orthoCameraEnabled = DEFAULT_REPLAY_CAMERA_SETTINGS.orthoCameraEnabled;
+  private orthoViews: OrthoCamera['view'][] = [];
   private screenDisplacementEffects = true;
+  private dustParticles = true;
+  private fog = true;
 
   private data: MapRenderData | null = null;
   private beatSource: () => number = () => 0;
@@ -110,12 +125,17 @@ export class MapView implements RenderView {
   constructor(
     quality = DEFAULT_QUALITY,
     private readonly onEnvironmentLoadSettled: () => void = () => undefined,
-    private readonly orthoOverlayElement: () => HTMLElement | null = () => null,
+    private readonly orthoOverlayElement: (index: number) => HTMLElement | null = () => null,
   ) {
     this.mirror = new PlanarMirror(quality, 6, 400);
     this.camera.position.set(...fixedCameraPosition(DEFAULT_REPLAY_CAMERA_SETTINGS.previewCameraDistance));
     this.scene.matrixAutoUpdate = false;
     this.scene.matrixWorldAutoUpdate = false;
+    this.scene.onBeforeRender = (_renderer, _scene, camera) => {
+      if (this.instanceCamera === camera || !this.environment?.root.visible) return;
+      this.environment.syncInstancedMeshes(camera);
+      this.instanceCamera = camera;
+    };
     this.camera.layers.enable(MAIN_ONLY_LAYER);
     this.camera.layers.enable(SCREEN_DISPLACEMENT_LAYER);
     this.camera.layers.enable(AFTER_SCREEN_DISPLACEMENT_LAYER);
@@ -124,7 +144,13 @@ export class MapView implements RenderView {
     this.scene.add(this.playerCameraRoot);
 
     const fog = this.pipeline.fogUniforms;
-    this.mapObjects = new MapObjectRenderer(this.mapRoot, fog, this.postBloom.screenDisplacementTexture, this.camera);
+    this.mapObjects = new MapObjectRenderer(
+      this.mapRoot,
+      fog,
+      this.postBloom.screenDisplacementTexture,
+      this.camera,
+      quality.noteReflectionQuality,
+    );
 
     this.skybox.frustumCulled = false;
     this.skybox.renderOrder = -1000;
@@ -135,13 +161,17 @@ export class MapView implements RenderView {
     this.mirror.mesh.visible = false;
     this.scene.add(this.mirror.mesh);
 
+    this.mapRoot.add(this.cutParticles.root);
     this.scene.add(this.mapRoot);
-    this.replayView = new ReplayView(this.camera, fog, this.environmentLights.directionalLights, () => {
-      this.mirror.updateMaterials(this.scene);
-    });
-    this.replayView.hudRoot.traverse((object) => {
-      object.layers.set(MAIN_ONLY_LAYER);
-    });
+    this.replayView = new ReplayView(
+      this.camera,
+      fog,
+      this.environmentLights.directionalLights,
+      this.postBloom.screenGrab,
+      () => {
+        this.mirror.updateMaterials(this.scene);
+      },
+    );
     this.scene.add(this.replayView.hudRoot);
     this.scene.add(this.replayView.root);
     this.mirror.updateMaterials(this.scene);
@@ -175,6 +205,7 @@ export class MapView implements RenderView {
           {
             fog: this.pipeline.fogUniforms,
             reflectionTexture: this.mirror.reflectionTexture,
+            sceneDepth: this.postBloom.sceneDepth,
             directionalLights: {
               directions: { value: this.environmentLights.directionalLights.directions },
               colors: { value: this.environmentLights.directionalLights.colors },
@@ -214,6 +245,7 @@ export class MapView implements RenderView {
     this.environmentRequest = null;
     this.environmentMirrorConsumers = collectMirrorConsumers(environment.root);
     this.scene.add(environment.root);
+    this.updateEnvironmentParticles();
     this.environmentLights.setEnvironment(environment);
     this.mirror.updateMaterials(this.scene);
     this.pipeline.setFogParams(environment.data.fogParams);
@@ -267,6 +299,10 @@ export class MapView implements RenderView {
     this.replayView.setHitScoreVisualizer(hitScoreVisualizer);
   }
 
+  setPPCurve(curve: PPCurve | null) {
+    this.replayView.setPPCurve(curve);
+  }
+
   setSongDuration(duration: number | null) {
     this.songDuration = duration ?? 0;
     this.replayView.setSongDuration(duration);
@@ -276,6 +312,7 @@ export class MapView implements RenderView {
     if (this.data !== null && events.length > 0) {
       applyReplayNoteEvents(this.data, events);
       this.mapObjects.invalidate();
+      this.cutParticles.setMap(this.data);
     }
     this.replayView.refreshTimeline();
   }
@@ -287,9 +324,12 @@ export class MapView implements RenderView {
   }
 
   setReplayCameraSettings(settings: ReplayCameraSettings) {
-    this.orthoCameraEnabled = settings.orthoCameraEnabled;
-    this.replayOrthographicOverlay.setView(settings.orthoCameraView);
+    this.orthoViews = orthoCameras(settings).map(({ view }) => view);
     this.replayView.setCameraSettings(settings);
+  }
+
+  setCustomSaber(shown: ShownCustomSaber | null) {
+    this.replayView.setCustomSaber(shown);
   }
 
   setReplaySaberSettings(settings: ReplaySaberSettings) {
@@ -302,6 +342,31 @@ export class MapView implements RenderView {
     this.mapObjects.setScreenDisplacementEffects(enabled);
   }
 
+  setCutParticles(settings: CutParticleSettings) {
+    this.cutParticles.setSettings(settings);
+  }
+
+  setDustParticles(enabled: boolean) {
+    this.dustParticles = enabled;
+    this.updateEnvironmentParticles();
+  }
+
+  setFog(enabled: boolean) {
+    this.fog = enabled;
+    this.updateEnvironmentParticles();
+  }
+
+  private updateEnvironmentParticles() {
+    for (const particles of this.environment?.particles ?? []) {
+      if (particles.name === DUST_PARTICLES) particles.visible = this.dustParticles;
+      if (particles.name === FOG_PARTICLES) particles.visible = this.fog;
+    }
+  }
+
+  setCameraNoise(enabled: boolean) {
+    this.postBloom.setCameraNoise(enabled);
+  }
+
   setPreviewNotesLookAtPlayer(enabled: boolean) {
     this.mapObjects.setPreviewNotesLookAtPlayer(enabled);
   }
@@ -312,6 +377,14 @@ export class MapView implements RenderView {
 
   setShowHitboxes(enabled: boolean) {
     this.mapObjects.setShowHitboxes(enabled);
+  }
+
+  setNoteScale(scale: number) {
+    this.mapObjects.setNoteScale(scale);
+  }
+
+  setWallVisibility(visibility: WallVisibility) {
+    this.mapObjects.setWallVisibility(visibility);
   }
 
   setPreviewHitLine(enabled: boolean) {
@@ -331,7 +404,12 @@ export class MapView implements RenderView {
     this.environmentLights.setMap(data, colors);
     this.replayView.setColors(colors);
     this.mapObjects.setMap(data, colors);
+    this.cutParticles.setMap(data);
     this.mirror.updateMaterials(this.scene);
+  }
+
+  get noteColors() {
+    return { left: this.colors.leftNote, right: this.colors.rightNote };
   }
 
   refreshMapColors(override?: InfoColorScheme) {
@@ -350,6 +428,7 @@ export class MapView implements RenderView {
 
   private clearMap() {
     this.mapObjects.clear();
+    this.cutParticles.setMap(null);
     this.data = null;
     this.replayView.setMapHasNotes(false);
     this.replayView.setNoodleTrailLocalSpace(false);
@@ -431,34 +510,45 @@ export class MapView implements RenderView {
       data.leftHanded,
     );
     this.mapObjects.update(now, this.replayView, this.baseProviders);
+    this.cutParticles.update(replayTime, this.colors);
   }
 
-  render(renderer: WebGLRenderer) {
-    const now = this.environment === null && this.data === null ? 0 : this.beatSource();
+  render(renderer: WebGLRenderer, beat = this.beatSource()) {
+    const now = this.environment === null && this.data === null ? 0 : beat;
     this.update(now);
+    this.mapObjects.noteReflection.render(renderer);
     this.scene.updateMatrixWorld();
     if (this.environment?.applyConstraints() === true) this.scene.updateMatrixWorld();
-    this.environment?.syncInstancedMeshes();
+    this.replayView.hudRoot.batch(this.camera);
+    this.instanceCamera = null;
     if (this.environment !== null) this.environmentLights.updateWorldLights(now);
-    if (hasVisibleMirrorConsumer(this.environmentMirrorConsumers, this.camera)) {
-      this.mirror.render(renderer, this.scene, this.camera, (mirrorRenderer, mirrorCamera) => {
+    const mirrorRegion = visibleMirrorRegion(this.environmentMirrorConsumers, this.camera);
+    if (mirrorRegion !== null) {
+      this.mirror.render(renderer, this.scene, this.camera, mirrorRegion, (mirrorRenderer, mirrorCamera) => {
         this.pipeline.render(mirrorRenderer, mirrorCamera, this.environmentLights.lightSegments);
       });
     }
     this.pipeline.render(renderer, this.camera, this.environmentLights.lightSegments);
+    const { grabsScreen } = this.replayView;
+    const wallRegion = this.mapRoot.visible ? this.mapObjects.wallDisplacementRegion(this.camera) : null;
+    const fog = (this.environment?.particles ?? []).filter(
+      (particles) => particles.name === FOG_PARTICLES && visibleInHierarchy(particles),
+    );
     this.postBloom.render(
       renderer,
       this.scene,
       this.camera,
-      this.mapRoot.visible ? this.mapObjects.wallDisplacementRegion(this.camera) : null,
+      grabsScreen ? fullScreenRegion : wallRegion,
+      grabsScreen,
+      fog,
     );
-    if (this.orthoCameraEnabled && this.replayView.hasReplay && !isForcedLightshowMode(this.lightshowMode)) {
-      const element = this.orthoOverlayElement();
-      if (element !== null) this.renderOrthographicOverlay(renderer, element, now);
+    if (this.orthoViews.length > 0 && this.replayView.hasReplay && !isForcedLightshowMode(this.lightshowMode)) {
+      this.renderOrthographicOverlays(renderer, now);
     }
+    if (mirrorRegion !== null) renderer.getContext().flush();
   }
 
-  private renderOrthographicOverlay(renderer: WebGLRenderer, element: HTMLElement, beat: number) {
+  private renderOrthographicOverlays(renderer: WebGLRenderer, beat: number) {
     const environmentRoot = this.environment?.root;
     const environmentVisible = environmentRoot?.visible ?? false;
     const skyboxVisible = this.skybox.visible;
@@ -479,8 +569,14 @@ export class MapView implements RenderView {
       fog._CustomFogHeightFogHeight.value = 1;
       fog._CustomFogHeightFogStartY.value = -1_000_000;
       if (this.screenDisplacementEffects) this.mapObjects.setScreenDisplacementEffects(false);
-      this.replayOrthographicOverlay.setHalfJumpDistance(this.data?.movementStateAt?.(beat).halfJumpDistance);
-      this.replayOrthographicOverlay.render(renderer, this.scene, element);
+      const halfJumpDistance = this.data?.movementStateAt?.(beat).halfJumpDistance;
+      this.orthoViews.forEach((view, index) => {
+        const element = this.orthoOverlayElement(index);
+        if (element === null) return;
+        this.replayOrthographicOverlay.setView(view);
+        this.replayOrthographicOverlay.setHalfJumpDistance(halfJumpDistance);
+        this.replayOrthographicOverlay.render(renderer, this.scene, element);
+      });
     } finally {
       if (this.screenDisplacementEffects) this.mapObjects.setScreenDisplacementEffects(true);
       fog._CustomFogAttenuation.value = fogAttenuation;
@@ -510,6 +606,7 @@ export class MapView implements RenderView {
 
   contextRestored() {
     this.pipeline.invalidate();
+    this.mapObjects.noteReflection.invalidate();
   }
 
   setSize(width: number, height: number) {
@@ -524,6 +621,7 @@ export class MapView implements RenderView {
       this.environment.dispose();
     }
     this.mapObjects.dispose();
+    this.cutParticles.dispose();
     this.replayView.dispose();
     this.replayOrthographicOverlay.dispose();
     this.skybox.material.dispose();

@@ -5,16 +5,28 @@ import type { InfoColorScheme } from './beatmap/info';
 import type { Rgb } from './colors';
 import { MAX_HSV_PROFILE_BYTES } from './replay/hit-score-visualizer-profile';
 import { replayColorScheme } from './replay/play-settings';
+import type { PPRealm } from './replay/pp';
 import type { ReplayMetadata } from './replay/types';
 
 export interface ViewerSettings {
   graphicsQuality: 'none' | 'low' | 'medium' | 'high';
+  noteReflectionQuality: 'low' | 'medium' | 'high';
   screenDisplacementEffects: boolean;
+  slashParticles: number;
+  explosionParticles: number;
+  dustParticles: boolean;
+  fog: boolean;
+  cameraNoise: boolean;
   previewHitNotes: boolean;
   previewHitLine: boolean;
   showHitboxes: boolean;
+  noteScale: number;
+  jumpDistance: number;
+  wallVisibility: WallVisibility;
   previewNotesLookAtPlayer: boolean;
   renderScale: number;
+  fpsCap: number;
+  showFps: boolean;
   staticLights: boolean;
   preferReplayColors: boolean;
   preferReplayEnvironment: boolean;
@@ -33,6 +45,7 @@ export interface ViewerSettings {
   overrideHsvProfile: boolean;
   preferReplayHsvProfile: boolean;
   hsvProfile: string;
+  customSaberId: string;
   showSabers: boolean;
   saberScale: number;
   saberBladeLength: number;
@@ -63,9 +76,17 @@ export interface ViewerSettings {
   audioOffsetMs: number;
   showBookmarks: boolean;
   reverseTimelineScroll: boolean;
+  ppCounter: 'off' | PPRealm;
   showHeadset: boolean;
+  showHud: boolean;
   orthoCameraEnabled: boolean;
   orthoCameraView: 'back' | 'left' | 'right';
+  orthoCameraX: number;
+  orthoCameraY: number;
+  secondOrthoCameraEnabled: boolean;
+  secondOrthoCameraView: 'back' | 'left' | 'right';
+  secondOrthoCameraX: number;
+  secondOrthoCameraY: number;
   replayCamera: 'static' | 'follow' | 'first-person';
   replayCameraSmoothing: boolean;
   replayCameraSmoothingSpeed: number;
@@ -84,16 +105,32 @@ export interface ViewerSettings {
   keepMapInfoVisible: boolean;
 }
 
+export type WallVisibility = 'all' | 'lanes' | 'none';
+
+export interface OrthoCamera {
+  view: ViewerSettings['orthoCameraView'];
+  x: number;
+  y: number;
+}
+
 export type HitsoundPreset = z.infer<typeof hitsoundPresetSchema>;
 
+export const MAX_CUT_PARTICLES = 3;
 export const MIN_AUDIO_OFFSET_MS = -1000;
 export const MAX_AUDIO_OFFSET_MS = 1000;
 
 export type ReplayCameraSettings = Pick<
   ViewerSettings,
   | 'showHeadset'
+  | 'showHud'
   | 'orthoCameraEnabled'
   | 'orthoCameraView'
+  | 'orthoCameraX'
+  | 'orthoCameraY'
+  | 'secondOrthoCameraEnabled'
+  | 'secondOrthoCameraView'
+  | 'secondOrthoCameraX'
+  | 'secondOrthoCameraY'
   | 'replayCamera'
   | 'replayCameraSmoothing'
   | 'replayCameraSmoothingSpeed'
@@ -108,6 +145,8 @@ export type ReplayCameraSettings = Pick<
   | 'replayCameraZRotation'
   | 'replayCameraForceUpright'
 >;
+
+export type CutParticleSettings = Pick<ViewerSettings, 'slashParticles' | 'explosionParticles'>;
 
 export type ReplayTrailSettings = Pick<
   ViewerSettings,
@@ -135,8 +174,15 @@ export type ReplaySaberSettings = Pick<
 
 export const DEFAULT_REPLAY_CAMERA_SETTINGS: ReplayCameraSettings = {
   showHeadset: true,
+  showHud: true,
   orthoCameraEnabled: false,
   orthoCameraView: 'back',
+  orthoCameraX: 0.99,
+  orthoCameraY: 0.12,
+  secondOrthoCameraEnabled: false,
+  secondOrthoCameraView: 'left',
+  secondOrthoCameraX: 0.99,
+  secondOrthoCameraY: 0.62,
   replayCamera: 'first-person',
   replayCameraSmoothing: true,
   replayCameraSmoothingSpeed: 4,
@@ -179,12 +225,23 @@ export const DEFAULT_REPLAY_SABER_SETTINGS: ReplaySaberSettings = {
 
 export const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
   graphicsQuality: 'high',
+  noteReflectionQuality: 'medium',
   screenDisplacementEffects: true,
+  slashParticles: 0.8,
+  explosionParticles: 0.1,
+  dustParticles: true,
+  fog: true,
+  cameraNoise: true,
   previewHitNotes: true,
   previewHitLine: false,
   showHitboxes: false,
+  noteScale: 1,
+  jumpDistance: 0,
+  wallVisibility: 'all',
   previewNotesLookAtPlayer: false,
   renderScale: 1,
+  fpsCap: 0,
+  showFps: false,
   staticLights: false,
   preferReplayColors: true,
   preferReplayEnvironment: true,
@@ -203,6 +260,7 @@ export const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
   overrideHsvProfile: false,
   preferReplayHsvProfile: true,
   hsvProfile: '',
+  customSaberId: '',
   ...DEFAULT_REPLAY_SABER_SETTINGS,
   hitsounds: true,
   hitsoundPreset: 'default',
@@ -216,6 +274,7 @@ export const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
   audioOffsetMs: 0,
   showBookmarks: false,
   reverseTimelineScroll: false,
+  ppCounter: 'ppv3',
   ...DEFAULT_REPLAY_CAMERA_SETTINGS,
   autoHide: true,
   liveChatCollapsed: false,
@@ -267,12 +326,23 @@ const hitsoundPresetSchema = z.enum([
 
 const viewerSettingsObjectSchema = z.object({
   graphicsQuality: z.catch(z.enum(['none', 'low', 'medium', 'high']), DEFAULT_VIEWER_SETTINGS.graphicsQuality),
+  noteReflectionQuality: z.catch(z.enum(['low', 'medium', 'high']), DEFAULT_VIEWER_SETTINGS.noteReflectionQuality),
   screenDisplacementEffects: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.screenDisplacementEffects),
+  slashParticles: numberSetting(DEFAULT_VIEWER_SETTINGS.slashParticles, 0, MAX_CUT_PARTICLES),
+  explosionParticles: numberSetting(DEFAULT_VIEWER_SETTINGS.explosionParticles, 0, MAX_CUT_PARTICLES),
+  dustParticles: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.dustParticles),
+  fog: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.fog),
+  cameraNoise: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.cameraNoise),
   previewHitNotes: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.previewHitNotes),
   previewHitLine: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.previewHitLine),
   showHitboxes: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showHitboxes),
+  noteScale: numberSetting(DEFAULT_VIEWER_SETTINGS.noteScale, 0.25, 2),
+  jumpDistance: numberSetting(DEFAULT_VIEWER_SETTINGS.jumpDistance, 0, 100),
+  wallVisibility: z.catch(z.enum(['all', 'lanes', 'none']), DEFAULT_VIEWER_SETTINGS.wallVisibility),
   previewNotesLookAtPlayer: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.previewNotesLookAtPlayer),
   renderScale: numberSetting(DEFAULT_VIEWER_SETTINGS.renderScale, 0.5, 1.5),
+  fpsCap: integerSetting(DEFAULT_VIEWER_SETTINGS.fpsCap, 0, 1000),
+  showFps: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showFps),
   staticLights: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.staticLights),
   preferReplayColors: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.preferReplayColors),
   preferReplayEnvironment: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.preferReplayEnvironment),
@@ -291,6 +361,7 @@ const viewerSettingsObjectSchema = z.object({
   overrideHsvProfile: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.overrideHsvProfile),
   preferReplayHsvProfile: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.preferReplayHsvProfile),
   hsvProfile: z.catch(z.string().check(z.maxLength(MAX_HSV_PROFILE_BYTES)), DEFAULT_VIEWER_SETTINGS.hsvProfile),
+  customSaberId: z.catch(z.union([z.enum(['', 'default']), z.uuid()]), ''),
   showSabers: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showSabers),
   saberScale: numberSetting(DEFAULT_VIEWER_SETTINGS.saberScale, 0.25, 3),
   saberBladeLength: numberSetting(DEFAULT_VIEWER_SETTINGS.saberBladeLength, 0.1, 2),
@@ -321,9 +392,17 @@ const viewerSettingsObjectSchema = z.object({
   audioOffsetMs: integerSetting(DEFAULT_VIEWER_SETTINGS.audioOffsetMs, MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS),
   showBookmarks: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showBookmarks),
   reverseTimelineScroll: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.reverseTimelineScroll),
+  ppCounter: z.catch(z.enum(['off', 'ppv3', 'main']), DEFAULT_VIEWER_SETTINGS.ppCounter),
   showHeadset: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showHeadset),
+  showHud: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.showHud),
   orthoCameraEnabled: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.orthoCameraEnabled),
   orthoCameraView: z.catch(z.enum(['back', 'left', 'right']), DEFAULT_VIEWER_SETTINGS.orthoCameraView),
+  orthoCameraX: numberSetting(DEFAULT_VIEWER_SETTINGS.orthoCameraX, 0, 1),
+  orthoCameraY: numberSetting(DEFAULT_VIEWER_SETTINGS.orthoCameraY, 0, 1),
+  secondOrthoCameraEnabled: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.secondOrthoCameraEnabled),
+  secondOrthoCameraView: z.catch(z.enum(['back', 'left', 'right']), DEFAULT_VIEWER_SETTINGS.secondOrthoCameraView),
+  secondOrthoCameraX: numberSetting(DEFAULT_VIEWER_SETTINGS.secondOrthoCameraX, 0, 1),
+  secondOrthoCameraY: numberSetting(DEFAULT_VIEWER_SETTINGS.secondOrthoCameraY, 0, 1),
   replayCamera: z.catch(z.enum(['static', 'follow', 'first-person']), DEFAULT_VIEWER_SETTINGS.replayCamera),
   replayCameraSmoothing: z.catch(z.boolean(), DEFAULT_VIEWER_SETTINGS.replayCameraSmoothing),
   replayCameraSmoothingSpeed: numberSetting(DEFAULT_VIEWER_SETTINGS.replayCameraSmoothingSpeed, 1, 20),
@@ -463,6 +542,22 @@ export function saveViewerSettings(settings: ViewerSettings, storage: Pick<Stora
   storage.setItem(storageKey, JSON.stringify(settings));
 }
 
+export function orthoCameras(settings: ReplayCameraSettings): OrthoCamera[] {
+  if (!settings.orthoCameraEnabled) return [];
+  const first = { view: settings.orthoCameraView, x: settings.orthoCameraX, y: settings.orthoCameraY };
+  if (!settings.secondOrthoCameraEnabled) return [first];
+  return [
+    first,
+    { view: settings.secondOrthoCameraView, x: settings.secondOrthoCameraX, y: settings.secondOrthoCameraY },
+  ];
+}
+
+export function orthoCameraPatch(index: number, { view, x, y }: OrthoCamera): Partial<ReplayCameraSettings> {
+  return index === 0
+    ? { orthoCameraView: view, orthoCameraX: x, orthoCameraY: y }
+    : { secondOrthoCameraView: view, secondOrthoCameraX: x, secondOrthoCameraY: y };
+}
+
 export function hexToRgb(hex: string): Rgb {
   return [
     Number.parseInt(hex.slice(1, 3), 16) / 255,
@@ -471,14 +566,25 @@ export function hexToRgb(hex: string): Rgb {
   ];
 }
 
+export function settingsForMap(settings: ViewerSettings, usesChromaOrNoodle: boolean): ViewerSettings {
+  if (!usesChromaOrNoodle) return settings;
+  return {
+    ...settings,
+    preferReplayEnvironment: false,
+    overrideEnvironment: false,
+    preferReplayColors: false,
+    customColors: false,
+    dustParticles: DEFAULT_VIEWER_SETTINGS.dustParticles,
+    fog: DEFAULT_VIEWER_SETTINGS.fog,
+  };
+}
+
 export function environmentForSettings(
   settings: Pick<ViewerSettings, 'preferReplayEnvironment' | 'overrideEnvironment' | 'environmentOverrideId'>,
   mapEnvironmentId: string,
   replayEnvironmentId: string | undefined,
-  usesChromaOrNoodle: boolean,
 ) {
-  if (!usesChromaOrNoodle && settings.preferReplayEnvironment && replayEnvironmentId !== undefined)
-    return replayEnvironmentId;
+  if (settings.preferReplayEnvironment && replayEnvironmentId !== undefined) return replayEnvironmentId;
   return settings.overrideEnvironment ? settings.environmentOverrideId : mapEnvironmentId;
 }
 

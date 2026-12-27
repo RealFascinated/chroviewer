@@ -5,7 +5,9 @@ import { DEFAULT_COLORS, type ColorScheme, type Rgb } from '../../core/colors';
 import { isForcedLightshowMode, type LightshowMode } from '../../core/lighting/basic-light';
 import type { NoodleTransform } from '../../core/noodle-runtime';
 import type { HitScoreVisualizerConfig } from '../../core/replay/hit-score-visualizer';
+import type { PPCurve } from '../../core/replay/pp';
 import { sampleReplayFrames, type ReplayFrameSample } from '../../core/replay/sampling';
+import { replaySaberEvents } from '../../core/replay/scoring';
 import type { Replay, ReplayPose, ReplayTransform } from '../../core/replay/types';
 import {
   DEFAULT_REPLAY_CAMERA_SETTINGS,
@@ -14,6 +16,10 @@ import {
   type ReplaySaberSettings,
 } from '../../core/viewer-settings';
 import type { FogUniforms } from '../bloomfog/pipeline';
+import { createCustomSaber } from '../custom-sabers/model';
+import type { ConvertedSaber } from '../custom-sabers/schema';
+import type { ScreenGrab } from '../custom-sabers/screen-grab';
+import type { CustomTrailStyle } from '../custom-sabers/trail';
 import { NoodlePlayerTransform } from '../map/noodle-player-transform';
 import {
   createSaberCoreMaterial,
@@ -41,6 +47,16 @@ import {
   type ReplaySaberModel,
   type ReplaySaberTrail,
 } from './saber';
+
+const { saberTrailDuration, saberTrailWidth, saberTrailBrightness } = DEFAULT_REPLAY_SABER_SETTINGS;
+const defaultTrailSettings = { saberTrailDuration, saberTrailWidth, saberTrailBrightness };
+
+export interface ShownCustomSaber {
+  asset: ConvertedSaber;
+  length: number;
+  width: number;
+  trail?: (CustomTrailStyle & { asset: ConvertedSaber | null }) | null;
+}
 
 function saberCoreColor([red, green, blue]: Rgb): Rgb {
   return [0.55 + red * 0.45, 0.55 + green * 0.45, 0.55 + blue * 0.45];
@@ -80,9 +96,14 @@ export class ReplayView {
   private readonly replaySabers: ReplaySaberModel[] = [];
   private readonly replayTrails: ReplaySaberTrail[] = [];
   private readonly replaySaberColorMaterials: { blade: ShaderMaterial; core: ShaderMaterial }[] = [];
+  private shownCustomSaber: ShownCustomSaber | null = null;
+  private customSabers: ReturnType<typeof createCustomSaber>[] = [];
+  private trailSabers: ReturnType<typeof createCustomSaber>[] = [];
+  private saberColors: [Rgb, Rgb] = [DEFAULT_COLORS.leftNote, DEFAULT_COLORS.rightNote];
   private replayTrailTime = Number.NEGATIVE_INFINITY;
   private localSpaceSaberTrail = false;
   private showHeadset = DEFAULT_REPLAY_CAMERA_SETTINGS.showHeadset;
+  private showHud = DEFAULT_REPLAY_CAMERA_SETTINGS.showHud;
   private orthographicOverlayRendering = false;
   private saberSettings = DEFAULT_REPLAY_SABER_SETTINGS;
   private replay: Replay | null = null;
@@ -93,7 +114,8 @@ export class ReplayView {
     camera: PerspectiveCamera,
     fog: FogUniforms,
     directionalLights: ReplayDirectionalLights,
-    refreshMirrorMaterials: () => void,
+    private readonly screenGrab: ScreenGrab,
+    private readonly refreshMirrorMaterials: () => void,
   ) {
     this.cameraController = new ReplayCameraController(camera);
     this.replayHeadset = new ReplayHeadset(fog, directionalLights, refreshMirrorMaterials);
@@ -194,7 +216,6 @@ export class ReplayView {
     this.lightshowMode = mode;
     const forced = isForcedLightshowMode(mode);
     this.updateRootVisibility();
-    this.gameplayHud.setEnabled(!forced);
     if (forced) this.clearTrails();
     this.cameraController.setForced(forced, this.hasReplay);
     this.updateHeadsetVisibility();
@@ -204,7 +225,7 @@ export class ReplayView {
     this.replay = replay;
     this.hasSampledReplayPose = false;
     this.gameplayHud.setReplay(replay, hitScoreVisualizer);
-    this.gameplayHud.setEnabled(!isForcedLightshowMode(this.lightshowMode));
+    this.applySaberEvents();
     this.clearTrails();
     this.cameraController.reset();
     this.updateRootVisibility();
@@ -234,18 +255,26 @@ export class ReplayView {
     this.updateRootVisibility();
   }
 
+  setPPCurve(curve: PPCurve | null) {
+    this.gameplayHud.setPPCurve(curve);
+  }
+
   setSongDuration(duration: number | null) {
     this.gameplayHud.setSongDuration(duration);
   }
 
   setCameraSettings(settings: ReplayCameraSettings) {
     this.showHeadset = settings.showHeadset;
+    this.showHud = settings.showHud;
+    this.updateRootVisibility();
     this.cameraController.setSettings(settings, isForcedLightshowMode(this.lightshowMode), this.hasReplay);
     this.updateHeadsetVisibility();
   }
 
   private updateRootVisibility() {
-    this.root.visible = !isForcedLightshowMode(this.lightshowMode) && this.hasPoses;
+    const enabled = !isForcedLightshowMode(this.lightshowMode);
+    this.root.visible = enabled && this.hasPoses;
+    this.gameplayHud.setEnabled(enabled && this.showHud);
   }
 
   private updateHeadsetVisibility() {
@@ -258,11 +287,76 @@ export class ReplayView {
     this.updateHeadsetVisibility();
   }
 
-  setSaberSettings(settings: ReplaySaberSettings) {
+  get grabsScreen() {
+    return this.root.visible && this.customSabers.some(({ root, grabsScreen }) => root.visible && grabsScreen);
+  }
+
+  private get customTrails() {
+    if (this.trailSabers.length > 0) return this.trailSabers.map(({ trails }) => trails);
+    const shown = this.shownCustomSaber;
+    return shown?.trail === undefined || shown.trail?.asset === shown.asset
+      ? this.customSabers.map(({ trails }) => trails)
+      : [];
+  }
+
+  setCustomSaber(shown: ShownCustomSaber | null) {
+    for (const saber of [...this.customSabers, ...this.trailSabers]) saber.dispose();
+    this.shownCustomSaber = shown;
+    const options = { screenGrab: this.screenGrab, trailStyle: shown?.trail ?? undefined };
+    const createPair = (asset: ConvertedSaber) => [
+      createCustomSaber(asset, 0, options),
+      createCustomSaber(asset, 1, options),
+    ];
+    const trailAsset = shown?.trail?.asset;
+    this.customSabers = shown === null ? [] : createPair(shown.asset);
+    this.trailSabers = trailAsset && trailAsset !== shown?.asset ? createPair(trailAsset) : [];
+    for (const pair of [this.customSabers, this.trailSabers]) {
+      pair.forEach((saber, index) => {
+        saber.root.scale.set(shown?.width ?? 1, shown?.width ?? 1, shown?.length ?? 1);
+        (index === 0 ? this.replayLeftOffset : this.replayRightOffset).add(saber.root);
+        saber.setColor(this.saberColors[index === 0 ? 0 : 1]);
+      });
+    }
+    for (const { root } of this.trailSabers) root.visible = false;
+    for (const trail of this.customTrails.flat()) {
+      (this.localSpaceSaberTrail ? this.replayPlayerRoot : this.root).add(trail.mesh);
+    }
+    this.refreshMirrorMaterials();
+    this.applySaberEvents();
+    this.setSaberSettings(this.saberSettings);
+  }
+
+  private applySaberEvents() {
+    const { replay } = this;
+    if (replay === null) return;
+    this.customSabers.forEach((saber, index) => saber.setEvents(replaySaberEvents(replay, index === 0 ? 0 : 1)));
+  }
+
+  setSaberSettings(selected: ReplaySaberSettings) {
     this.clearTrails();
-    this.saberSettings = { ...settings };
-    for (const saber of this.replaySabers) setReplaySaberSettings(saber, settings);
-    for (const trail of this.replayTrails) setReplaySaberTrailSettings(trail, settings);
+    this.saberSettings = { ...selected };
+    const shown = this.shownCustomSaber;
+    const settings = { ...selected, ...(shown !== null && defaultTrailSettings) };
+    if (shown?.trail) {
+      settings.saberScale = 1;
+      settings.saberBladeLength = Math.max(shown.length, 0.01);
+      settings.saberTrailDuration = shown.trail.duration ?? 0.4;
+      settings.saberTrailWidth = (shown.trail.width ?? settings.saberBladeLength) / settings.saberBladeLength;
+    }
+    for (const saber of this.replaySabers) {
+      setReplaySaberSettings(saber, settings);
+      saber.root.visible = settings.showSabers && this.customSabers.length === 0;
+    }
+    for (const saber of this.customSabers) {
+      saber.root.visible = settings.showSabers;
+    }
+    this.replayTrails.forEach((trail, index) => {
+      setReplaySaberTrailSettings(trail, settings);
+      if (shown?.trail === null || shown?.trail?.asset || this.customTrails[index]?.length) trail.mesh.visible = false;
+    });
+    for (const trail of this.customTrails.flat()) {
+      trail.mesh.visible = settings.showSaberTrails && settings.showSabers;
+    }
     this.applySaberOffsets();
   }
 
@@ -270,6 +364,7 @@ export class ReplayView {
     if (enabled === this.localSpaceSaberTrail) return;
     this.localSpaceSaberTrail = enabled;
     this.clearTrails();
+    for (const trail of this.customTrails.flat()) (enabled ? this.replayPlayerRoot : this.root).add(trail.mesh);
     for (const trail of this.replayTrails) {
       (enabled ? this.replayPlayerRoot : this.root).add(trail.mesh);
     }
@@ -280,6 +375,10 @@ export class ReplayView {
   }
 
   setColors(colors: ColorScheme) {
+    this.saberColors = [colors.leftNote, colors.rightNote];
+    for (const pair of [this.customSabers, this.trailSabers]) {
+      pair.forEach((saber, index) => saber.setColor(this.saberColors[index === 0 ? 0 : 1]));
+    }
     [colors.leftNote, colors.rightNote].forEach((color, index) => {
       const materials = this.replaySaberColorMaterials[index];
       const bladeColor = shaderUniformValue(materials?.blade, '_Color');
@@ -374,7 +473,8 @@ export class ReplayView {
     leftHanded = false,
   ) {
     if (this.replay === null) return;
-    this.gameplayHud.update(time);
+    for (const saber of [...this.customSabers, ...this.trailSabers]) saber.update(time);
+    if (this.hudRoot.visible) this.gameplayHud.update(time);
     const sample = sampleReplayFrames(this.replay.poses, time);
     if (sample === null) return;
     resetTransform(this.replayPlayerRoot);
@@ -420,6 +520,7 @@ export class ReplayView {
   private clearTrails() {
     this.replayTrailTime = Number.NEGATIVE_INFINITY;
     for (const trail of this.replayTrails) clearReplaySaberTrail(trail);
+    for (const trail of this.customTrails.flat()) trail.clear();
   }
 
   private applySaberOffsets() {
@@ -435,7 +536,8 @@ export class ReplayView {
   }
 
   private updateTrails(time: number, frames: readonly ReplayPose[], sample: ReplayFrameSample) {
-    const duration = this.saberSettings.saberTrailDuration;
+    const customTrails = this.customTrails.flat();
+    const duration = Math.max(this.saberSettings.saberTrailDuration, ...customTrails.map((trail) => trail.duration));
     if (!this.saberSettings.showSaberTrails || time === this.replayTrailTime) return;
     if (time < this.replayTrailTime || time - this.replayTrailTime > duration) this.clearTrails();
     const last = this.replayTrails[0]?.nodes.at(-1);
@@ -448,12 +550,14 @@ export class ReplayView {
       this.forEachTrailPoint((trail, base, tip) => {
         addReplaySaberTrailNode(trail, frame.time, base, tip);
       });
+      for (const trail of customTrails) trail.add(frame.time);
     }
     this.sampleTransform(this.replayLeftHand, sample.from.leftHand, sample.to.leftHand, sample.amount);
     this.sampleTransform(this.replayRightHand, sample.from.rightHand, sample.to.rightHand, sample.amount);
     this.forEachTrailPoint((trail, base, tip) => {
       updateReplaySaberTrail(trail, time, base, tip);
     });
+    for (const trail of customTrails) trail.update(time);
     this.replayTrailTime = time;
   }
 
@@ -472,6 +576,7 @@ export class ReplayView {
   }
 
   dispose() {
+    for (const saber of [...this.customSabers, ...this.trailSabers]) saber.dispose();
     this.replayHeadset.dispose();
     this.gameplayHud.dispose();
     for (const geometry of this.replayGeometries) geometry.dispose();

@@ -22,6 +22,7 @@ export function loopWindow(center: number, length: number, duration: number): Lo
 
 export interface SongClock {
   duration: number;
+  audio: AudioBuffer | null;
   audioBlocked(): boolean;
   isPlaying(): boolean;
   getRate(): number;
@@ -40,6 +41,7 @@ export interface SongClock {
 }
 
 export interface ClockDriver {
+  audio?: AudioBuffer;
   now(): number;
   start?(songTime: number, rate: number, audioOffset: number): void;
   stop?(): void;
@@ -82,6 +84,7 @@ export function createClock(duration: number, songBpm: number, driver: ClockDriv
 
   return {
     duration,
+    audio: driver.audio ?? null,
     audioBlocked: () => driver.audioBlocked?.() ?? false,
     isPlaying: () => {
       syncEnd();
@@ -148,22 +151,24 @@ export function createSilentClock(
   return createClock(duration, songBpm, { now });
 }
 
-export interface AudioClockOptions {
-  audioData: ArrayBuffer;
-  songBpm: number;
-  volume?: number;
-  context?: AudioContext;
+export function prepareSongAudio(data: ArrayBuffer) {
+  const sampleRate = vorbisSampleRate(data);
+  if (sampleRate === undefined || globalThis.OfflineAudioContext === undefined) return data;
+  const context = new OfflineAudioContext(2, 1, sampleRate);
+  return { sampleRate, decoded: decodeAudio(context, data) };
 }
+
+export type SongAudio = ReturnType<typeof prepareSongAudio>;
 
 type AudioPlaybackState = { kind: 'idle' } | { kind: 'playing'; source: AudioBufferSourceNode } | { kind: 'disposed' };
 
-export async function createAudioClock({ audioData, songBpm, volume = 1, context }: AudioClockOptions) {
-  const ownsContext = context === undefined;
+export async function createAudioClock(audioData: SongAudio, songBpm: number, volume: number) {
   if (navigator.audioSession) navigator.audioSession.type = 'playback';
-  const ctx = context ?? new AudioContext();
-  const decoded = await decodeAudio(ctx, audioData);
+  const encoded = audioData instanceof ArrayBuffer;
+  const ctx = new AudioContext(encoded ? undefined : { sampleRate: audioData.sampleRate });
+  const decoded = await (encoded ? decodeAudio(ctx, audioData) : audioData.decoded);
   if (decoded.isErr()) {
-    if (ownsContext) void ctx.close();
+    void ctx.close();
     return decoded;
   }
   const buffer = decoded.value;
@@ -188,6 +193,7 @@ export async function createAudioClock({ audioData, songBpm, volume = 1, context
   }
 
   const driver: ClockDriver = {
+    audio: buffer,
     now: () => performance.now() / 1000,
     audioBlocked: () => output !== 'parked' && ctx.state !== 'running',
     start: (songTime, rate, audioOffset) => {
@@ -244,7 +250,7 @@ export async function createAudioClock({ audioData, songBpm, volume = 1, context
       stopSource();
       playback = { kind: 'disposed' };
       gain.disconnect();
-      if (ownsContext) void ctx.close();
+      void ctx.close();
     },
   };
 
@@ -252,7 +258,7 @@ export async function createAudioClock({ audioData, songBpm, volume = 1, context
   return Result.ok(createClock(buffer.duration, songBpm, driver));
 }
 
-async function decodeAudio(ctx: AudioContext, audioData: ArrayBuffer) {
+async function decodeAudio(ctx: BaseAudioContext, audioData: ArrayBuffer) {
   const native = await Result.tryPromise(() => ctx.decodeAudioData(audioData.slice(0)));
   if (native.isOk() || !isOggAudio(audioData)) return native;
   return decodeOggVorbis(ctx, audioData);
@@ -263,7 +269,16 @@ function isOggAudio(audioData: ArrayBuffer) {
   return signature[0] === 0x4f && signature[1] === 0x67 && signature[2] === 0x67 && signature[3] === 0x53;
 }
 
-async function decodeOggVorbis(ctx: AudioContext, audioData: ArrayBuffer) {
+function vorbisSampleRate(audioData: ArrayBuffer) {
+  if (audioData.byteLength < 44 || !isOggAudio(audioData)) return;
+  const view = new DataView(audioData);
+  if (view.getUint8(26) !== 1 || view.getUint8(27) !== 30 || view.getUint8(28) !== 1) return;
+  if (new TextDecoder().decode(new Uint8Array(audioData, 29, 6)) !== 'vorbis') return;
+  const rate = view.getUint32(40, true);
+  return rate === 44100 || rate === 48000 ? rate : undefined;
+}
+
+async function decodeOggVorbis(ctx: BaseAudioContext, audioData: ArrayBuffer) {
   return Result.tryPromise(async () => {
     const { OggVorbisDecoderWebWorker } = await import('@wasm-audio-decoders/ogg-vorbis');
     const decoder = new OggVorbisDecoderWebWorker();

@@ -21,6 +21,7 @@ import { z } from 'zod';
 
 import { MULTISAMPLE_DEPTH_STENCIL_RESOLVE_OPTIONS } from '../platform';
 import { mirrorTextureSize, type QualitySettings } from '../quality';
+import type { ScreenRegion } from '../screen-region';
 import {
   cameraSpacePlane,
   planeDistanceToPoint,
@@ -33,6 +34,7 @@ import { MirrorPassMaterial } from './mirror-pass-material';
 export const MAIN_ONLY_LAYER = 1;
 export const SCREEN_DISPLACEMENT_LAYER = 2;
 export const AFTER_SCREEN_DISPLACEMENT_LAYER = 3;
+export const FOG_LAYER = 4;
 
 const MEDIUM_REFLECTION_LAYERS = 536885504;
 const HIGH_REFLECTION_LAYERS = 537952032;
@@ -121,6 +123,7 @@ export class PlanarMirror {
     renderer: WebGLRenderer,
     scene: Scene,
     camera: PerspectiveCamera,
+    region: ScreenRegion,
     prepareReflection?: (renderer: WebGLRenderer, camera: PerspectiveCamera) => void,
   ) {
     if (this.target === null) return;
@@ -165,10 +168,21 @@ export class PlanarMirror {
     const prevTarget = renderer.getRenderTarget();
     renderer.getClearColor(this.clearColorTmp);
     const prevClearAlpha = renderer.getClearAlpha();
+    const prevAutoClear = renderer.autoClear;
+    const { target } = this;
+    const left = Math.max(Math.floor(region.minX * target.width) - 2, 0);
+    const bottom = Math.max(Math.floor(region.minY * target.height) - 2, 0);
+    const right = Math.min(Math.ceil(region.maxX * target.width) + 2, target.width);
+    const top = Math.min(Math.ceil(region.maxY * target.height) + 2, target.height);
     try {
       renderer.setClearColor(0x000000, 0);
-      renderer.setRenderTarget(this.target);
+      renderer.setRenderTarget(target);
       prepareReflection?.(renderer, mirror);
+      renderer.clear();
+      renderer.autoClear = false;
+      target.scissor.set(left, bottom, right - left, top - bottom);
+      target.scissorTest = true;
+      renderer.setRenderTarget(target);
       obliqueProjection(
         camera.projectionMatrix,
         clipPlane,
@@ -180,6 +194,8 @@ export class PlanarMirror {
       mirror.projectionMatrixInverse.copy(mirror.projectionMatrix).invert();
       renderer.render(scene, mirror);
     } finally {
+      target.scissorTest = false;
+      renderer.autoClear = prevAutoClear;
       renderer.setRenderTarget(prevTarget);
       renderer.setClearColor(this.clearColorTmp, prevClearAlpha);
       for (const material of this.flippedMaterials) {

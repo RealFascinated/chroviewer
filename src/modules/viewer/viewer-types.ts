@@ -13,7 +13,7 @@ export interface MapMeta {
 export interface DifficultyRow {
   key: string;
   label: string;
-  difficulty?: Difficulty;
+  difficulty?: Difficulty | { load: () => Promise<Difficulty> };
   infoDifficulty?: InfoDifficulty;
   environmentId?: string;
   replayEnvironmentId?: string;
@@ -34,6 +34,7 @@ export interface ViewerSourceLink {
 
 export interface ActiveSelection {
   data: MapRenderData;
+  jumpDistance: number;
   environmentId: string;
   mapEnvironmentId: string;
   replayEnvironmentId?: string;
@@ -41,6 +42,10 @@ export interface ActiveSelection {
   mapColorScheme?: InfoColorScheme;
 }
 
-export type ViewerPanel = 'about' | 'share' | 'speed' | 'lights' | 'camera' | 'volume' | null;
+export type TransportPanel = 'beat' | 'camera' | 'lights' | 'options' | 'speed' | 'volume';
+
+export type ViewerPanel = 'about' | 'share' | TransportPanel | null;
+
+export type DockPanel = 'chat' | 'settings';
 
 export type ViewerSource = ConfigurableViewerSource | 'link';

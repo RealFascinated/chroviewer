@@ -37,17 +37,16 @@ export interface LiveExperienceState {
 }
 
 export interface ChatExperience {
-  audioBlocked: boolean;
   canChat: boolean;
   chatError: boolean;
   messages: LiveChatMessage[];
   pendingChatMessageIds: string[];
   sendChatMessage(text: string): boolean;
-  unlockAudio(): Promise<boolean>;
 }
 
 export interface LiveExperience extends LiveExperienceState, ChatExperience {
   player: ScoreSaberReplayPlayer | null;
+  unlockAudio(): Promise<boolean>;
 }
 
 interface LiveTransport {
@@ -60,7 +59,7 @@ export interface LiveExperienceOptions {
   appendReplayHeightEvents: (events: ReplayHeightEvent[]) => void;
   appendReplayNoteEvents: (events: ReplayNoteEvent[]) => void;
   hasLiveMap: (hash: string) => boolean;
-  loadLiveReplay: (hash: string, replay: Replay) => Promise<SourceResult<void>>;
+  loadLiveReplay: (hash: string, replay: Replay, playerId: string) => Promise<SourceResult<void>>;
   selectedKey: string;
   target: LiveTarget | null;
   transport: LiveTransport;

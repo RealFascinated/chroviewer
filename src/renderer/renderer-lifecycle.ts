@@ -1,10 +1,12 @@
 import { WebGLRenderer } from 'three';
 
+import { fixRenderClock } from './render-clock';
 import { nextRenderDeadline } from './render-frame-pacing';
 import { effectivePixelRatio } from './render-scale';
+import { YuvReadback } from './yuv-readback';
 
 export interface RenderView {
-  render(renderer: WebGLRenderer): void;
+  render(renderer: WebGLRenderer, beat?: number): void;
   setSize(width: number, height: number): void;
   contextRestored(): void;
 }
@@ -15,11 +17,16 @@ export class RendererLifecycle {
   private view: RenderView | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private frameHandle: number | null = null;
-  private nextFrameAt = 0;
   private width = -1;
   private height = -1;
   private contextLost = false;
+  private capturing = false;
   private renderScale = 1;
+  private frameInterval = 0;
+  private nextFrameAt = 0;
+  private lastFrameAt = 0;
+  private measuredAt = 0;
+  private measuredFrames = 0;
 
   attach(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -44,7 +51,7 @@ export class RendererLifecycle {
     });
     this.resizeObserver.observe(canvas.parentElement ?? canvas);
     this.resize();
-    this.startLoop();
+    this.scheduleFrame();
   }
 
   setView(view: RenderView) {
@@ -58,21 +65,65 @@ export class RendererLifecycle {
     this.resize();
   }
 
-  renderNow() {
+  setFpsCap(cap: number) {
+    this.frameInterval = cap === 0 ? 0 : 1000 / cap;
+    this.nextFrameAt = 0;
+  }
+
+  takeFps() {
+    const elapsed = this.lastFrameAt - this.measuredAt;
+    const fps = elapsed > 0 ? (this.measuredFrames * 1000) / elapsed : 0;
+    this.measuredAt = this.lastFrameAt;
+    this.measuredFrames = 0;
+    return fps;
+  }
+
+  renderNow(beat?: number) {
     if (this.renderer === null || this.view === null || this.contextLost) return false;
-    this.view.render(this.renderer);
+    this.view.render(this.renderer, beat);
     return true;
+  }
+
+  beginCapture(width: number, height: number) {
+    if (this.renderer === null || this.view === null || this.contextLost) return false;
+    this.capturing = true;
+    this.stopLoop();
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(width, height, false);
+    this.view.setSize(width, height);
+    return true;
+  }
+
+  captureAt(milliseconds: number) {
+    fixRenderClock(milliseconds);
+    const rendered = this.renderNow();
+    fixRenderClock(null);
+    return rendered;
+  }
+
+  openReadback(width: number, height: number) {
+    if (this.renderer === null) throw new Error('renderer is unavailable');
+    return new YuvReadback(this.renderer, width, height);
+  }
+
+  endCapture() {
+    this.capturing = false;
+    this.width = -1;
+    this.height = -1;
+    this.applyPixelRatio();
+    this.resize();
+    this.scheduleFrame();
   }
 
   private applyPixelRatio() {
     const renderer = this.renderer;
-    if (renderer === null) return;
+    if (renderer === null || this.capturing) return;
     const pixelRatio = effectivePixelRatio(devicePixelRatio, this.renderScale);
     if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
   }
 
   private resize() {
-    if (!this.renderer || !this.canvas) return;
+    if (!this.renderer || !this.canvas || this.capturing) return;
     const parent = this.canvas.parentElement;
     const width = parent?.clientWidth ?? innerWidth;
     const height = parent?.clientHeight ?? innerHeight;
@@ -92,7 +143,7 @@ export class RendererLifecycle {
   private readonly handleContextRestored = () => {
     this.contextLost = false;
     this.view?.contextRestored();
-    this.startLoop();
+    this.scheduleFrame();
   };
 
   private readonly handleVisibilityChange = () => {
@@ -102,16 +153,11 @@ export class RendererLifecycle {
     }
     this.applyPixelRatio();
     this.resize();
-    this.startLoop();
+    this.scheduleFrame();
   };
 
   private get paused() {
-    return this.contextLost || document.hidden;
-  }
-
-  private startLoop() {
-    this.nextFrameAt = 0;
-    this.scheduleFrame();
+    return this.contextLost || this.capturing || document.hidden;
   }
 
   private scheduleFrame() {
@@ -124,9 +170,13 @@ export class RendererLifecycle {
     if (this.paused) return;
     this.scheduleFrame();
     if (this.renderer === null || this.view === null) return;
-    const nextFrameAt = nextRenderDeadline(timestamp, this.nextFrameAt);
-    if (nextFrameAt === null) return;
-    this.nextFrameAt = nextFrameAt;
+    if (this.frameInterval > 0) {
+      const nextFrameAt = nextRenderDeadline(timestamp, this.nextFrameAt, this.frameInterval);
+      if (nextFrameAt === null) return;
+      this.nextFrameAt = nextFrameAt;
+    }
+    this.lastFrameAt = timestamp;
+    this.measuredFrames++;
     this.view.render(this.renderer);
   };
 

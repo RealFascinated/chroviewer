@@ -1,6 +1,7 @@
 import { Result } from 'better-result';
 import { z } from 'zod';
 
+import type { PPCurve, PPRealm } from '../../core/replay/pp';
 import { env } from '../../env';
 import { requestArrayBuffer, requestJson } from '../http';
 import { SourceError } from '../source-error';
@@ -13,6 +14,7 @@ import type {
   ScoreSaberReplaySource,
   SourceResult,
 } from '../source-types';
+import { scoreSaberReplayUrl, scoreSaberScoreUrl } from '../source-urls';
 import type {
   LeaderboardControllerGetDifficultiesForHashData,
   LeaderboardControllerGetLeaderboardByIdData,
@@ -20,6 +22,11 @@ import type {
   PlayerControllerGetPlayerScoresData,
   ScoreControllerGetScoreData,
 } from './generated/api-contracts';
+import { replaySaberSchema, type ReplaySaber } from './replay-saber';
+
+export const PPV3_REALM_ID = '2';
+const MAIN_REALM_ID = '1';
+const ppPerStar = 450 / 10.685333512;
 
 interface ResolveOptions {
   onProgress?: DownloadProgressHandler;
@@ -54,6 +61,7 @@ type LeaderboardDifficultyContract = Pick<
 >;
 
 interface ScoreContract {
+  saber?: ReplaySaber | null;
   leaderboard: {
     difficulty: Pick<ScoreControllerGetScoreData['leaderboard']['difficulty'], 'difficulty' | 'gameMode'>;
     map: Pick<ScoreControllerGetScoreData['leaderboard']['map'], 'hash'>;
@@ -88,6 +96,7 @@ const leaderboardDifficultiesSchema: z.ZodType<LeaderboardDifficultyContract[]> 
 );
 
 const scoreSchema: z.ZodType<ScoreContract> = z.object({
+  saber: replaySaberSchema.nullish(),
   leaderboard: z.object({
     difficulty: z.object({
       difficulty: z.int(),
@@ -105,6 +114,15 @@ const scoreSchema: z.ZodType<ScoreContract> = z.object({
       name: z.string(),
     }),
   }),
+});
+
+const leaderboardRankingSchema = z.object({
+  realm: z.object({ leaderboardStatus: z.string(), stars: z.number() }),
+});
+
+const ppCurveSchema = z.object({
+  maxPP: z.number().positive().optional(),
+  curve: z.array(z.tuple([z.number(), z.number()])).min(1),
 });
 
 const playerSchema: z.ZodType<PlayerContract> = z.object({
@@ -209,6 +227,30 @@ export async function fetchScoreSaberLeaderboards(
   });
 }
 
+export async function fetchScoreSaberPPCurve(
+  leaderboardId: number,
+  realm: PPRealm,
+  options: ResolveOptions = {},
+): Promise<SourceResult<PPCurve | null>> {
+  const realmId = realm === 'ppv3' ? PPV3_REALM_ID : MAIN_REALM_ID;
+  const ranking = await requestJson(
+    `${env.VITE_SCORESABER_API_URL}/api/v2/leaderboards/${leaderboardId}?realmId=${realmId}`,
+    leaderboardRankingSchema,
+    { ...options, source: 'scoresaber', label: `ScoreSaber leaderboard ${leaderboardId}`, operation: 'load-pp-curve' },
+  );
+  if (ranking.isErr()) return Result.err(ranking.error);
+  if (ranking.value.realm.leaderboardStatus !== 'RANKED') return Result.ok(null);
+  const curve = await requestJson(
+    `${env.VITE_SCORESABER_API_URL}/api/v2/realms/${realmId}/pp-curve?leaderboardId=${leaderboardId}`,
+    ppCurveSchema,
+    { ...options, source: 'scoresaber', label: `ScoreSaber PP curve ${leaderboardId}`, operation: 'load-pp-curve' },
+  );
+  return curve.map(({ maxPP, curve: points }) => ({
+    maxPP: maxPP ?? ranking.value.realm.stars * ppPerStar,
+    curve: points,
+  }));
+}
+
 export async function fetchScoreSaberPlayer(
   playerId: string,
   options: ResolveOptions = {},
@@ -222,12 +264,16 @@ export async function fetchScoreSaberPlayer(
       }),
     );
   }
-  const player = await requestJson(`${env.VITE_SCORESABER_API_URL}/api/v2/players/${playerId}`, playerSchema, {
-    ...options,
-    source: 'scoresaber',
-    label: `ScoreSaber player ${playerId}`,
-    operation: 'load-player',
-  });
+  const player = await requestJson(
+    `${env.VITE_SCORESABER_API_URL}/api/v2/players/${playerId}?realmId=${PPV3_REALM_ID}`,
+    playerSchema,
+    {
+      ...options,
+      source: 'scoresaber',
+      label: `ScoreSaber player ${playerId}`,
+      operation: 'load-player',
+    },
+  );
   return player.map((value) => replayPlayer(value, { id: playerId, name: 'Player', avatar: '', country: '' }));
 }
 
@@ -241,12 +287,16 @@ export async function fetchScoreSaberReplay(
     const metadata = yield* Result.await(metadataPromise);
     const [replay, player] = await Promise.all([
       metadata.scoreId === scoreId ? replayPromise : fetchScoreSaberReplayFile(metadata.scoreId, options),
-      requestJson(`${env.VITE_SCORESABER_API_URL}/api/v2/players/${metadata.playerId}`, playerSchema, {
-        ...options,
-        source: 'scoresaber',
-        label: `ScoreSaber player ${metadata.playerId}`,
-        operation: 'load-player',
-      }),
+      requestJson(
+        `${env.VITE_SCORESABER_API_URL}/api/v2/players/${metadata.playerId}?realmId=${PPV3_REALM_ID}`,
+        playerSchema,
+        {
+          ...options,
+          source: 'scoresaber',
+          label: `ScoreSaber player ${metadata.playerId}`,
+          operation: 'load-player',
+        },
+      ),
     ]);
     if (replay.isErr()) return replay;
     return Result.ok({
@@ -270,16 +320,12 @@ export async function fetchScoreSaberReplayMetadata(scoreId: string, options: Re
       }),
     );
   }
-  const score = await requestJson(
-    `${env.VITE_SCORESABER_API_URL}/api/v2/scores/${scoreId}?includeScoreStats=false`,
-    scoreSchema,
-    {
-      ...options,
-      source: 'scoresaber',
-      label: `ScoreSaber score ${scoreId}`,
-      operation: 'load-score',
-    },
-  );
+  const score = await requestJson(scoreSaberScoreUrl(scoreId), scoreSchema, {
+    ...options,
+    source: 'scoresaber',
+    label: `ScoreSaber score ${scoreId}`,
+    operation: 'load-score',
+  });
   return score.andThen((value) => replayMetadata(value, scoreId));
 }
 
@@ -293,7 +339,7 @@ export async function fetchScoreSaberReplayFile(scoreId: string, options: Resolv
       }),
     );
   }
-  return requestArrayBuffer(`${env.VITE_SCORESABER_API_URL}/api/v2/scores/${scoreId}/replay`, {
+  return requestArrayBuffer(scoreSaberReplayUrl(scoreId), {
     ...options,
     source: 'scoresaber',
     label: `ScoreSaber replay ${scoreId}`,
@@ -329,6 +375,7 @@ function replayMetadata(score: ScoreContract, requestedScoreId: string) {
     hash: score.leaderboard.map.hash,
     difficulty: score.leaderboard.difficulty.difficulty,
     characteristic,
+    saber: score.saber ?? null,
     playerId: player.id,
     player: {
       id: player.id,
