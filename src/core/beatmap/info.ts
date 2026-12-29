@@ -216,7 +216,7 @@ export interface InfoDifficulty {
   mappers: string[];
   lighters: string[];
   customLabel: string;
-  usesChromaOrNoodle: boolean;
+  mods: string[];
   customColors?: LegacyColorOverrides;
   environmentRemoval: string[];
 }
@@ -294,10 +294,14 @@ export function difficultyName(difficulty: string) {
   return difficultyRank(difficulty) === 9 ? 'Expert+' : difficulty;
 }
 
+const MODDED_CHARACTERISTIC = /^RhythmGame|-(?:PinkPlay_Controllable|XC_Gamepad)$|OldDots$/gi;
+
 export function matchesDifficulty(info: InfoDifficulty, target: { difficulty: number; characteristic: string }) {
+  const played = target.characteristic.toLowerCase();
+  const characteristic = info.characteristic.toLowerCase();
   return (
     difficultyRank(info.difficulty) === target.difficulty &&
-    info.characteristic.toLowerCase() === target.characteristic.toLowerCase()
+    (characteristic === played || characteristic === played.replace(MODDED_CHARACTERISTIC, ''))
   );
 }
 
@@ -374,10 +378,7 @@ function parseV2Info(input: BeatSaberJsonValue): MapInfo {
         mappers: [],
         lighters: [],
         customLabel: difficulty._customData?._difficultyLabel ?? '',
-        usesChromaOrNoodle: [
-          ...(difficulty._customData?._requirements ?? []),
-          ...(difficulty._customData?._suggestions ?? []),
-        ].some((mod) => mod === 'Chroma' || mod === 'Noodle Extensions'),
+        mods: [...(difficulty._customData?._requirements ?? []), ...(difficulty._customData?._suggestions ?? [])],
         customColors: customColors(difficulty._customData),
         environmentRemoval: environmentRemoval(difficulty._customData),
       })),
@@ -440,9 +441,7 @@ function parseV4Info(input: BeatSaberJsonValue): MapInfo {
       mappers: entry.beatmapAuthors.mappers,
       lighters: entry.beatmapAuthors.lighters,
       customLabel: entry.customData?.difficultyLabel ?? '',
-      usesChromaOrNoodle: [...(entry.customData?.requirements ?? []), ...(entry.customData?.suggestions ?? [])].some(
-        (mod) => mod === 'Chroma' || mod === 'Noodle Extensions',
-      ),
+      mods: [...(entry.customData?.requirements ?? []), ...(entry.customData?.suggestions ?? [])],
       customColors: customColors(entry.customData),
       environmentRemoval: environmentRemoval(entry.customData),
     };
